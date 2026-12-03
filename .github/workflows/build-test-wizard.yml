@@ -1,0 +1,26 @@
+name: Build PackOut Test Wizard
+on:
+  push:
+    paths:
+      - 'tests/PackOutTestWizard.cpp'
+      - '.github/workflows/build-test-wizard.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Compile standalone wizard
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /utf-8 /O2 /MT tests\PackOutTestWizard.cpp /Fe:PackOutTestWizard.exe /link /SUBSYSTEM:WINDOWS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PackOutTestWizard
+          path: PackOutTestWizard.exe
+          retention-days: 7
+          if-no-files-found: error

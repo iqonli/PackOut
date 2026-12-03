@@ -1,4 +1,4 @@
-name: Build PackOut 2.0
+name: Build PackOut 2
 
 on:
   push:
@@ -32,8 +32,20 @@ jobs:
           cl /nologo /std:c++17 /EHsc /W4 /utf-8 /O2 /MT
           PackOut2.cpp
           /Fe:PackOut2-${{ matrix.arch }}.exe
-          /link /SUBSYSTEM:WINDOWS
+          /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
 
+      - name: Verify embedded manifest and imports
+        shell: pwsh
+        run: |
+          $exe = 'PackOut2-${{ matrix.arch }}.exe'
+          & mt.exe -nologo "-inputresource:$exe;#1" -out:packout.manifest
+          if ($LASTEXITCODE -ne 0) { throw 'Missing embedded manifest' }
+          [xml]$manifest = Get-Content packout.manifest -Raw
+          $dep = $manifest.SelectSingleNode("//*[local-name()='dependentAssembly']/*[local-name()='assemblyIdentity'][@name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']")
+          if (-not $dep) { throw 'Common Controls v6 manifest dependency missing' }
+          $imports = & dumpbin.exe /imports $exe | Out-String
+          if ($LASTEXITCODE -ne 0 -or $imports -match '(?i)COMCTL32\.dll') { throw 'Unexpected static Common Controls import' }
+          Write-Host 'Embedded Common Controls v6; no static COMCTL32 import'
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:

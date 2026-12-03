@@ -1,4 +1,4 @@
-// PackOut 2.0 - single-file Windows Shell utility, C++17.
+// PackOut 2.0.1 - single-file Windows Shell utility, C++17.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define UNICODE
@@ -23,10 +23,9 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "user32.lib")
-#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
@@ -105,9 +104,25 @@ static int dialog(const std::wstring& title, const std::wstring& message,
     cfg.cButtons = count;
     cfg.nDefaultButton = selected;
     int choice = IDCANCEL;
-    if (FAILED(TaskDialogIndirect(&cfg, &choice, nullptr, nullptr)))
-        MessageBoxW(nullptr, message.c_str(), title.c_str(), MB_ICONWARNING | MB_OK);
-    return choice;
+    // Resolve the v6-only entry point at runtime. An absent activation context
+    // or older Common Controls must never prevent the EXE from starting.
+    using TaskDialogFn = HRESULT (WINAPI*)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
+    HMODULE controls = LoadLibraryExW(L"comctl32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (controls) {
+        auto proc = reinterpret_cast<TaskDialogFn>(GetProcAddress(controls, "TaskDialogIndirect"));
+        if (!proc) proc = reinterpret_cast<TaskDialogFn>(GetProcAddress(controls, MAKEINTRESOURCEA(345)));
+        HRESULT result = proc ? proc(&cfg, &choice, nullptr, nullptr) : E_NOTIMPL;
+        FreeLibrary(controls);
+        if (SUCCEEDED(result)) return choice;
+    }
+    // Preserve the only custom choice (open the folder) even without v6.
+    if (buttons && count == 2 && buttons[0].nButtonID == 101 && buttons[1].nButtonID == 102) {
+        std::wstring fallback = message + L"\n\n是否打开文件夹？";
+        return MessageBoxW(nullptr, fallback.c_str(), title.c_str(),
+                           MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES ? 101 : 102;
+    }
+    MessageBoxW(nullptr, message.c_str(), title.c_str(), MB_ICONWARNING | MB_OK);
+    return IDCANCEL;
 }
 static void showError(const std::wstring& title, const std::wstring& message) {
     dialog(title, message, nullptr, 0, 0, TDCBF_CLOSE_BUTTON);
@@ -400,7 +415,7 @@ static std::wstring input() {
 static void prompt() { output(L">", 14); }
 static void settings() {
     for (;;) {
-        output(L"\nPackOut v2.0\n\n设置\n\n", 10);
+        output(L"\nPackOut v2.0.1\n\n设置\n\n", 10);
         output(L"1=安装右键菜单\n2=卸载右键菜单\n0=返回\n\n");
         prompt();
         std::wstring c = input();
@@ -415,8 +430,8 @@ static void settings() {
 static int interactive(bool forceNewConsole = false) {
     if (forceNewConsole) AllocConsole(); // dedicated window for automation/CLI
     if (!openConsole()) return 1;
-    SetConsoleTitleW(L"PackOut 2.0");
-    output(L"\nPackOut v2.0\nby IQ Online Studio, github.com/iqonli\n\n", 10);
+    SetConsoleTitleW(L"PackOut 2.0.1");
+    output(L"\nPackOut v2.0.1\nby IQ Online Studio, github.com/iqonli\n\n", 10);
     output(L"拆散指定文件夹，将内容移至上一级目录。\n\n");
     for (;;) {
         output(L"1=AutoDel   移动内容，删除空文件夹\n"
@@ -456,7 +471,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (!ok) showError(L"无法修改右键菜单", errorText(GetLastError()));
         code = ok ? 0 : 1;
     } else {
-        if (openConsole()) output(L"PackOut v2.0\n"
+        if (openConsole()) output(L"PackOut v2.0.1\n"
             L"  PackOut2.exe --autodel \"C:\\folder\"\n"
             L"  PackOut2.exe --remain \"C:\\folder\"\n"
             L"  PackOut2.exe --install\n  PackOut2.exe --uninstall\n");

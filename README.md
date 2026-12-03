@@ -1,4 +1,4 @@
-# PackOut 2.0
+# PackOut 2.0.1
 
 把一个文件夹的内容提升到上一级目录，不拆散内部的子文件夹，也不解压压缩包。
 
@@ -33,7 +33,9 @@ AutoDel 只使用 `RemoveDirectoryW` 删除空源目录，不会递归删除剩�
 GitHub Actions 使用 MSVC 编译 x64 和 x86，Artifacts 保留 3 天。手动编译：
 
 ```cmd
-cl /nologo /std:c++17 /EHsc /W4 /utf-8 /O2 /MT PackOut2.cpp /Fe:PackOut2.exe /link /SUBSYSTEM:WINDOWS
+cl /nologo /std:c++17 /EHsc /W4 /utf-8 /O2 /MT PackOut2.cpp /Fe:PackOut2.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
 ```
+
+2.0.1 修复 Common Controls 序数 345 导致的启动失败，任务对话框改为运行时加载，无法加载时使用 MessageBox。构建检查嵌入的 v6 清单及静态导入表。
 
 Windows 7 的兼容性需在对应系统中验证。实机文件操作测试优先使用临时目录。

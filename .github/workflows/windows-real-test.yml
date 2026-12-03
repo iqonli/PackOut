@@ -29,7 +29,7 @@ jobs:
         run: >
           cl /nologo /std:c++17 /EHsc /W4 /utf-8 /O2 /MT
           PackOut2.cpp /Fe:PackOut2-test.exe
-          /link /SUBSYSTEM:WINDOWS
+          /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
 
       - name: Exercise real Windows Shell operations and capture desktop
         shell: pwsh

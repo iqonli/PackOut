@@ -198,7 +198,11 @@ struct Progress {
         if(!d)return DefWindowProcW(w,msg,wp,lp);
         if(msg==WM_CLOSE){if(d->finished)DestroyWindow(w);else{d->cancel=true;SetWindowTextW(d->current,L"正在取消…");}return 0;}
         if(msg==WM_CTLCOLORSTATIC){HWND child=reinterpret_cast<HWND>(lp);HDC dc=reinterpret_cast<HDC>(wp);
-            if(child==d->successLabel)SetTextColor(dc,RGB(0,128,0));else if(child==d->failureLabel)SetTextColor(dc,RGB(192,0,0));else if(child==d->warningLabel)SetTextColor(dc,RGB(230,126,0));
+            COLORREF color=GetSysColor(COLOR_BTNTEXT);
+            if(child==d->successLabel&&d->success>0)color=RGB(0,128,0);
+            else if(child==d->failureLabel&&d->failed>0)color=RGB(192,0,0);
+            else if(child==d->warningLabel&&d->warnings>0)color=RGB(184,153,0);
+            SetTextColor(dc,color);
             SetBkMode(dc,TRANSPARENT);return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));}
         if(msg==WM_COMMAND&&d->finished){switch(LOWORD(wp)){
             case 201:d->clipboard();return 0;
@@ -231,6 +235,7 @@ struct Progress {
             SetWindowTextW(amount,(bytes(done+active)+L"/"+bytes(total)).c_str());
         }
         SetWindowTextW(successLabel,(L"SUCCESS="+std::to_wstring(success)).c_str());SetWindowTextW(failureLabel,(L"FAILED="+std::to_wstring(failed)).c_str());
+        InvalidateRect(successLabel,nullptr,TRUE);InvalidateRect(failureLabel,nullptr,TRUE);
     }
     void start(){scanning=false;SendMessageW(bar,PBM_SETMARQUEE,FALSE,0);SetWindowLongPtrW(bar,GWL_STYLE,GetWindowLongPtrW(bar,GWL_STYLE)&~PBS_MARQUEE);SendMessageW(bar,PBM_SETRANGE32,0,10000);update(nullptr,true);}
     void err(const fs::path& p,const std::wstring& s){++failed;log+=L"FAILED "+p.wstring()+L"\r\n"+s+L"\r\n\r\n";}
@@ -256,19 +261,31 @@ struct Progress {
         SetWindowTextW(successLabel,(L"SUCCESS="+std::to_wstring(success)).c_str());SetWindowTextW(failureLabel,(L"FAILED="+std::to_wstring(failed)).c_str());
         duplicateLabel=control(wnd,L"STATIC",L"DUPLICATE="+std::to_wstring(duplicate),0,16,112,180,24);
         warningLabel=control(wnd,L"STATIC",L"WARNING="+std::to_wstring(warnings),0,210,112,180,24);
+        InvalidateRect(warningLabel,nullptr,TRUE);
         control(wnd,L"STATIC",L"SKIPPED="+std::to_wstring(skipped),0,405,112,200,24);
         control(wnd,L"STATIC",L"详细信息",0,16,144,620,22);
         static HMODULE rich=LoadLibraryW(L"Msftedit.dll");
         reportBox=control(wnd,rich?L"RICHEDIT50W":L"EDIT",log,ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|WS_VSCROLL|WS_TABSTOP,16,170,630,280,0,WS_EX_CLIENTEDGE);
         if(rich&&reportBox){
-            auto s=getText(reportBox);
-            for(const auto& status:std::vector<std::pair<std::wstring,COLORREF>>{{L"FAILED ",RGB(192,0,0)},{L"WARNING ",RGB(230,126,0)},{L"SUCCESS ",RGB(0,128,0)}}){
-                size_t pos=0;while((pos=s.find(status.first,pos))!=std::wstring::npos){
-                    CHARRANGE range{static_cast<LONG>(pos),static_cast<LONG>(pos+status.first.size()-1)};SendMessageW(reportBox,EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&range));
-                    CHARFORMAT2W fmt{};fmt.cbSize=sizeof(fmt);fmt.dwMask=CFM_COLOR;fmt.crTextColor=status.second;SendMessageW(reportBox,EM_SETCHARFORMAT,SCF_SELECTION,reinterpret_cast<LPARAM>(&fmt));pos+=status.first.size();
+            // RichEdit stores paragraph breaks differently from WM_GETTEXT.
+            // Use its native search positions instead of indexing a CRLF string.
+            SendMessageW(reportBox,EM_SETREADONLY,FALSE,0);
+            for(const auto& status:std::vector<std::pair<std::wstring,COLORREF>>{{L"FAILED ",RGB(192,0,0)},{L"WARNING ",RGB(184,153,0)},{L"SUCCESS ",RGB(0,128,0)}}){
+                LONG pos=0;
+                for(;;){
+                    FINDTEXTEXW find{};find.chrg.cpMin=pos;find.chrg.cpMax=-1;find.lpstrText=const_cast<wchar_t*>(status.first.c_str());
+                    LRESULT hit=SendMessageW(reportBox,EM_FINDTEXTEXW,FR_DOWN|FR_MATCHCASE,reinterpret_cast<LPARAM>(&find));
+                    if(hit<0)break;
+                    CHARRANGE range{find.chrgText.cpMin,find.chrgText.cpMax-1};
+                    SendMessageW(reportBox,EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&range));
+                    CHARFORMAT2W fmt{};fmt.cbSize=sizeof(fmt);fmt.dwMask=CFM_COLOR;fmt.dwEffects=0;fmt.crTextColor=status.second;
+                    SendMessageW(reportBox,EM_SETCHARFORMAT,SCF_SELECTION,reinterpret_cast<LPARAM>(&fmt));
+                    pos=find.chrgText.cpMax;
                 }
             }
             CHARRANGE range{0,0};SendMessageW(reportBox,EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&range));
+            SendMessageW(reportBox,EM_SETREADONLY,TRUE,0);
+            InvalidateRect(reportBox,nullptr,TRUE);
         }
         control(wnd,L"BUTTON",L"复制报告",WS_TABSTOP,300,466,104,30,201);
         auto open=control(wnd,L"BUTTON",L"打开文件夹",WS_TABSTOP,412,466,120,30,202);EnableWindow(open,!destinations.empty());

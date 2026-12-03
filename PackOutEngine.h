@@ -182,10 +182,22 @@ struct InputDialog {
     }
 };
 struct Options {
-    int naming=0,fileRule=-1,dirRule=-1;bool merge=false,dedup=false,configured=false;
+    int naming=0,fileRule=-1,dirRule=-1;bool merge=false,dedup=false,configured=false;int recursive=-1;bool shellSelect=false;
     std::wstring pattern=L"%filename% (%index%)",sep=L"_";fs::path report;
 };
 static constexpr wchar_t TAKE_SETTINGS[]=L"Software\\IQ Online Studio\\PackOut";
+static bool recursiveSetting(){
+    HKEY h=nullptr;DWORD value=0,size=sizeof(value),type=0;
+    if(RegOpenKeyExW(HKEY_CURRENT_USER,TAKE_SETTINGS,0,KEY_QUERY_VALUE,&h)==ERROR_SUCCESS){
+        if(RegQueryValueExW(h,L"RecursiveTarget",nullptr,&type,reinterpret_cast<BYTE*>(&value),&size)!=ERROR_SUCCESS||type!=REG_DWORD)value=0;
+        RegCloseKey(h);
+    }return value!=0;
+}
+static DWORD setRecursiveSetting(bool on){
+    HKEY h=nullptr;DWORD err=RegCreateKeyExW(HKEY_CURRENT_USER,TAKE_SETTINGS,0,nullptr,0,KEY_SET_VALUE,nullptr,&h,nullptr);
+    if(err!=ERROR_SUCCESS)return err;
+    DWORD value=on?1:0;err=RegSetValueExW(h,L"RecursiveTarget",0,REG_DWORD,reinterpret_cast<const BYTE*>(&value),sizeof(value));RegCloseKey(h);return err;
+}
 static void loadTakeSettings(Options& o){
     HKEY h=nullptr;if(RegOpenKeyExW(HKEY_CURRENT_USER,TAKE_SETTINGS,0,KEY_QUERY_VALUE,&h)!=ERROR_SUCCESS)return;
     auto read=[&](const wchar_t* key,std::wstring& v){wchar_t b[513]{};DWORD type=0,n=sizeof(b);if(RegQueryValueExW(h,key,nullptr,&type,reinterpret_cast<BYTE*>(b),&n)==ERROR_SUCCESS&&type==REG_SZ){b[512]=0;v=b;}};
@@ -208,8 +220,9 @@ static bool takeOptions(Options& o,size_t count) {
 // Append-only UTF-8 per-user AutoDel journal. Complete operations are compacted out.
 struct HistoryFile {
     fs::path source,dest; wchar_t state=L'N'; U64 size=0,lo=0,hi=0; std::wstring error;
+    bool originalHashed=false;U64 originalSize=0,originalLo=0,originalHi=0;
 };
-struct HistoryRoot {fs::path source,output; U64 warnings=0;std::map<std::wstring,HistoryFile> files;};
+struct HistoryRoot {fs::path source,output; U64 warnings=0;std::map<std::wstring,HistoryFile> files;std::set<fs::path> directories;bool snapshot=false,complete=false,finalized=false;};
 struct HistoryOperation {std::wstring id;U64 ms=0;std::map<std::wstring,HistoryRoot> roots;};
 static std::string historyUtf8(const std::wstring& s){
     if(s.empty())return {};int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0,nullptr,nullptr);
@@ -244,9 +257,10 @@ struct HistoryStore {
     }
     ~HistoryStore(){if(mutex){if(locked)ReleaseMutex(mutex);CloseHandle(mutex);}}
     static std::wstring opLine(const HistoryOperation& o){std::wostringstream s;s<<L"B "<<std::quoted(o.id)<<L" "<<o.ms<<L"\n";return s.str();}
-    static std::wstring rootLine(const HistoryOperation& o,const HistoryRoot& r){std::wostringstream s;s<<L"R "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<std::quoted(r.output.wstring())<<L" "<<r.warnings<<L"\n";return s.str();}
+    static std::wstring rootLine(const HistoryOperation& o,const HistoryRoot& r){std::wostringstream s;s<<L"R "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<std::quoted(r.output.wstring())<<L" "<<r.warnings<<L" "<<r.snapshot<<L" "<<r.complete<<L" "<<r.finalized<<L"\n";return s.str();}
+    static std::wstring directoryLine(const HistoryOperation& o,const HistoryRoot& r,const fs::path& p){std::wostringstream s;s<<L"D "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<std::quoted(p.wstring())<<L"\n";return s.str();}
     static std::wstring fileLine(const HistoryOperation& o,const HistoryRoot& r,const HistoryFile& f){
-        std::wostringstream s;s<<L"F "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<f.state<<L" "<<f.size<<L" "<<f.lo<<L" "<<f.hi<<L" "<<std::quoted(f.source.wstring())<<L" "<<std::quoted(f.dest.wstring())<<L" "<<std::quoted(historyClean(f.error))<<L"\n";return s.str();
+        std::wostringstream s;s<<L"F "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<f.state<<L" "<<f.size<<L" "<<f.lo<<L" "<<f.hi<<L" "<<std::quoted(f.source.wstring())<<L" "<<std::quoted(f.dest.wstring())<<L" "<<std::quoted(historyClean(f.error))<<L" "<<f.originalHashed<<L" "<<f.originalSize<<L" "<<f.originalLo<<L" "<<f.originalHi<<L"\n";return s.str();
     }
     static void write(const fs::path& p,const std::wstring& data,DWORD disposition,DWORD access){
         auto b=historyUtf8(data);HANDLE h=CreateFileW(longPath(p).c_str(),access,FILE_SHARE_READ,nullptr,disposition,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
@@ -267,10 +281,19 @@ struct HistoryStore {
             if(type==L'B'){if(!(s>>ms))throw std::runtime_error("history format");auto& o=operations[id];o.id=id;o.ms=ms;}
             else {
                 auto it=operations.find(id);if(it==operations.end()||!(s>>std::quoted(root)))throw std::runtime_error("history format");
-                if(type==L'R'){if(!(s>>std::quoted(out)>>w))throw std::runtime_error("history format");auto& r=it->second.roots[normalizedKey(root)];r.source=root;r.output=out;r.warnings=w;}
+                if(type==L'R'){if(!(s>>std::quoted(out)>>w))throw std::runtime_error("history format");auto& r=it->second.roots[normalizedKey(root)];r.source=root;r.output=out;r.warnings=w;
+                    // Old 2.2.0 journal lines have no snapshot suffix.
+                    if(s>>r.snapshot){if(!(s>>r.complete>>r.finalized))throw std::runtime_error("history snapshot");}
+                }
+                else if(type==L'D'){
+                    auto ri=it->second.roots.find(normalizedKey(root));std::wstring dir;
+                    if(ri==it->second.roots.end()||!(s>>std::quoted(dir))||!beneath(fs::path(dir),ri->second.source))throw std::runtime_error("history directory");
+                    ri->second.directories.insert(fs::path(dir));
+                }
                 else if(type==L'F'){
                     auto ri=it->second.roots.find(normalizedKey(root));
                     if(ri==it->second.roots.end()||!(s>>f.state>>f.size>>f.lo>>f.hi>>std::quoted(src)>>std::quoted(dst)>>std::quoted(err))||std::wstring(L"NPSFDKUCQ").find(f.state)==std::wstring::npos)throw std::runtime_error("history format");
+                    if(s>>f.originalHashed){if(!(s>>f.originalSize>>f.originalLo>>f.originalHi))throw std::runtime_error("history original hash");}
                     f.source=src;f.dest=dst;f.error=err;if(!beneath(f.source,ri->second.source))throw std::runtime_error("history source");
                     ri->second.files[normalizedKey(f.source)]=std::move(f);
                 }else throw std::runtime_error("history format");
@@ -280,7 +303,7 @@ struct HistoryStore {
     }
     void compact(){
         if(operations.empty()){if(!DeleteFileW(path.c_str())&&!missing(GetLastError()))throw std::runtime_error("history delete");return;}
-        std::wstring data;for(auto& kv:operations){auto& o=kv.second;data+=opLine(o);for(auto& rv:o.roots){auto& r=rv.second;data+=rootLine(o,r);for(auto& fv:r.files)data+=fileLine(o,r,fv.second);}}
+        std::wstring data;for(auto& kv:operations){auto& o=kv.second;data+=opLine(o);for(auto& rv:o.roots){auto& r=rv.second;data+=rootLine(o,r);for(auto& d:r.directories)data+=directoryLine(o,r,d);for(auto& fv:r.files)data+=fileLine(o,r,fv.second);}}
         GUID id{};if(FAILED(CoCreateGuid(&id)))throw std::runtime_error("history temp");wchar_t b[40]{};StringFromGUID2(id,b,40);auto tmp=path.parent_path()/(std::wstring(L"history.")+b+L".tmp");
         try{write(tmp,data,CREATE_NEW,GENERIC_WRITE);if(!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("history replace");}
         catch(...){DeleteFileW(tmp.c_str());throw;}
@@ -297,7 +320,8 @@ struct HistoryStore {
 struct Progress {
     HWND wnd{},modeLabel{},current{},percent{},bar{},amount{},successLabel{},failureLabel{},summaryLabel{},duplicateLabel{},warningLabel{},reportBox{};
     Mode mode;U64 total=0,done=0,active=0,success=0,failed=0,duplicate=0,skipped=0,warnings=0;bool cancel=false,finished=false,scanning=true;
-    std::wstring log;std::vector<fs::path> destinations;ULONGLONG lastUpdate=0;
+    std::wstring log;std::vector<fs::path> destinations,results;int packDepth=0;ULONGLONG lastUpdate=0;
+    bool deferDirRemoval=false;
     fs::path sameNameRoot; // Only set while promoting a direct same-name child in AutoDel.
     HistoryStore* history=nullptr;HistoryOperation* histOp=nullptr;HistoryRoot* histRoot=nullptr;HistoryFile* histFile=nullptr;bool undoing=false;bool forceApproved=false;U64 forceSize=0,forceLo=0,forceHi=0;
     explicit Progress(Mode m):mode(m){}
@@ -358,6 +382,7 @@ struct Progress {
     void warn(const fs::path& p,const std::wstring& s){++warnings;if(histRoot&&!undoing)++histRoot->warnings;log+=L"WARNING "+p.wstring()+L"\r\n"+s+L"\r\n\r\n";}
     void skip(const fs::path& p){++skipped;log+=L"SKIPPED "+p.wstring()+L"\r\n";}
     void finishFile(U64 n){active=0;done+=n;update(nullptr,true);}
+    void addResult(const fs::path& p){for(auto& q:results)if(normalizedKey(p)==normalizedKey(q))return;results.push_back(p);}
     void addDest(const fs::path& p){for(auto& q:destinations)if(normalizedKey(p)==normalizedKey(q))return;destinations.push_back(p);}
     int finish(const fs::path& out) {
         finished=true;active=0;if(cancel)log+=L"操作已被用户取消。\r\n";
@@ -509,7 +534,7 @@ static bool transfer(const Node& n,const fs::path& target,Mode mode,bool replace
     fs::path temp;
     {
         Handle source(openRead(n.path));if(!source.ok()||!identity(source.h,before)){g.err(n.path,L"无法读取源文件："+errorText(GetLastError()));return false;}
-        if(mode==Mode::AutoDel&&!historyBeforeMove(source.h,target,g))return false;
+        if((mode==Mode::AutoDel||mode==Mode::PackIn)&&!historyBeforeMove(source.h,target,g))return false;
         temp=tempPath(target.parent_path());if(temp.empty()){g.err(n.path,L"无法创建目标临时文件。");return false;}
         BOOL stop=FALSE;
         if(!CopyFileExW(longPath(n.path).c_str(),longPath(temp).c_str(),copyProgress,&g,&stop,0)){
@@ -605,6 +630,7 @@ static void packNodeImpl(const Node& n,fs::path target,Mode mode,Options& o,Prog
             if(c<0)return;if(c==2){skipTree(n,g);g.finishFile(n.weight);return;}
             if(c==1){target=uniqueName(target.parent_path(),target.filename().wstring(),g,n.path,nullptr,true,true);if(target.empty()){g.finishFile(n.weight);return;}a=INVALID_FILE_ATTRIBUTES;}
         }
+        U64 successBefore=g.success,duplicateBefore=g.duplicate;
         bool created=a==INVALID_FILE_ATTRIBUTES;
         if(created&&!CreateDirectoryW(longPath(target).c_str(),nullptr)){g.err(target,errorText(GetLastError()));g.finishFile(n.weight);return;}
         if(attr(target)&FILE_ATTRIBUTE_REPARSE_POINT){g.err(target,L"目标是重解析点。");g.finishFile(n.weight);return;}
@@ -622,7 +648,8 @@ static void packNodeImpl(const Node& n,fs::path target,Mode mode,Options& o,Prog
             DWORD flags=n.flags&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_READONLY|FILE_ATTRIBUTE_ARCHIVE|FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
             if(flags&&!SetFileAttributesW(longPath(target).c_str(),flags))g.warn(target,L"无法保留文件夹属性："+errorText(GetLastError()));
         }
-        if(mode==Mode::AutoDel&&!g.cancel&&safeParents(n.path)&&!(attr(n.path)&FILE_ATTRIBUTE_REPARSE_POINT)&&!RemoveDirectoryW(longPath(n.path).c_str())&&GetLastError()!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(GetLastError()));
+        if(g.packDepth==1&&(created||g.success>successBefore||g.duplicate>duplicateBefore))g.addResult(target);
+        if(mode==Mode::AutoDel&&!g.deferDirRemoval&&!g.cancel&&safeParents(n.path)&&!(attr(n.path)&FILE_ATTRIBUTE_REPARSE_POINT)&&!RemoveDirectoryW(longPath(n.path).c_str())&&GetLastError()!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(GetLastError()));
         return;
     }
     bool replace=false;
@@ -634,17 +661,18 @@ static void packNodeImpl(const Node& n,fs::path target,Mode mode,Options& o,Prog
         int c=fileChoice(n,target,o,g,mixed);if(c<0)return;
         if(c==3){g.skip(n.path);g.finishFile(n.weight);return;}
         if(c==2&&!mixed&&sameContent(n.path,target,g)){
-            if(mode!=Mode::AutoDel||removeVerified(n.path,target,nullptr,g,true)){++g.duplicate;g.finishFile(n.weight);return;}
+            if(mode!=Mode::AutoDel||removeVerified(n.path,target,nullptr,g,true)){++g.duplicate;if(g.packDepth==1)g.addResult(target);g.finishFile(n.weight);return;}
             // A hash match alone cannot authorize deleting an original.
             if(g.cancel)return;
         }
         if(c==0&&!mixed)replace=true;
         else{target=uniqueName(target.parent_path(),target.filename().wstring(),g,n.path,nullptr,true);if(target.empty()){g.finishFile(n.weight);return;}}
     }
-    if(transfer(n,target,mode,replace,g))++g.success;
+    if(transfer(n,target,mode,replace,g)){++g.success;if(g.packDepth==1)g.addResult(target);}
     if(!g.cancel)g.finishFile(n.weight);
 }
 static void packNode(const Node& n,fs::path target,Mode mode,Options& o,Progress& g,const std::vector<fs::path>& roots){
+    struct Depth{int& n;explicit Depth(int& v):n(v){++n;}~Depth(){--n;}} depth(g.packDepth);
     if(!g.histRoot||!n.valid||n.dir()||g.cancel){packNodeImpl(n,target,mode,o,g,roots);return;}
     auto& f=g.histRoot->files.at(normalizedKey(n.path));g.histFile=&f;
     U64 s=g.success,d=g.duplicate,k=g.skipped,fail=g.failed;size_t before=g.log.size();
@@ -653,12 +681,40 @@ static void packNode(const Node& n,fs::path target,Mode mode,Options& o,Progress
     if(g.failed>fail)f.error=g.log.substr(before);
     g.history->save(*g.histOp,*g.histRoot,f);g.histFile=nullptr;
 }
-static void historyRegister(const Node& n,HistoryRoot& r,HistoryOperation& o,std::wstring& lines){
-    if(n.dir()&&n.valid){for(auto& c:n.children)historyRegister(c,r,o,lines);return;}
+static void historyRegister(const Node& n,HistoryRoot& r,HistoryOperation& o,std::wstring& lines,Progress& g){
+    if(n.dir()){
+        if(!n.valid){r.complete=false;return;}
+        r.directories.insert(n.path);lines+=HistoryStore::directoryLine(o,r,n.path);
+        for(auto& c:n.children)historyRegister(c,r,o,lines,g);return;
+    }
     HistoryFile f;f.source=n.path;f.size=n.size;f.state=n.valid?L'N':L'F';if(!n.valid)f.error=L"扫描失败或已跳过。";
+    if(n.valid&&!g.cancel&&safeParents(n.path)){
+        Handle h(openRead(n.path));BY_HANDLE_FILE_INFORMATION before{},after{};Hash hash{};
+        if(h.ok()&&identity(h.h,before)&&hashFile(h.h,hash,g)&&identity(h.h,after)&&unchanged(before,after)){
+            f.originalHashed=true;f.originalSize=hash.size;f.originalLo=hash.lo;f.originalHi=hash.hi;
+            f.size=hash.size;f.lo=hash.lo;f.hi=hash.hi;
+            // The snapshot covers ordinary data. Do not claim equality when
+            // named streams cannot be completely verified.
+            if(!noExtraStreams(n.path))r.complete=false;
+        }
+    }
+    if(!f.originalHashed)r.complete=false;
     auto& x=r.files[normalizedKey(n.path)];x=std::move(f);lines+=HistoryStore::fileLine(o,r,x);
 }
-
+static const Node& recursiveSource(const Node& n){
+    auto* p=&n;
+    while(p->valid&&p->dir()&&p->children.size()==1&&p->children[0].valid&&p->children[0].dir())p=&p->children[0];
+    return *p;
+}
+static bool validTree(const Node& n){if(!n.valid)return false;for(auto& c:n.children)if(!validTree(c))return false;return true;}
+static void removeOriginalDirs(const Node& n,Progress& g){
+    if(!n.dir()||!n.valid)return;
+    for(auto& c:n.children)removeOriginalDirs(c,g);
+    auto a=attr(n.path);if(a==INVALID_FILE_ATTRIBUTES)return;
+    if(safeParents(n.path)&&(a&FILE_ATTRIBUTE_DIRECTORY)&&!(a&FILE_ATTRIBUTE_REPARSE_POINT)&&!RemoveDirectoryW(longPath(n.path).c_str())){
+        auto err=GetLastError();if(err!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(err));
+    }
+}
 struct Flat {const Node* node;fs::path relative;std::wstring raw,desired;bool original=false;};
 static std::vector<Flat> flattenTree(const std::vector<const Node*>& roots,bool merge,int naming,const std::wstring& sep) {
     struct Entry{const Node* n;fs::path rel;};std::deque<Entry> q;std::vector<Flat> out;
@@ -685,6 +741,7 @@ static void takeGroup(const std::vector<const Node*>& roots,bool merge,Options& 
     if(!safeParents(first)){g.err(first,L"无法访问输出文件夹的上级目录。");for(auto* r:roots)g.finishFile(r->weight);return;}
     auto output=makeOutput(first.parent_path(),name,g,first,tail);
     if(output.empty()){for(auto* r:roots)g.finishFile(r->weight);return;}
+    g.addResult(output);
     auto files=flattenTree(roots,merge,o.naming,o.sep);
     std::set<std::wstring> reserved,originals;
     // Reserve the first occurrence of every original name before assigning conflict names.
@@ -728,11 +785,29 @@ static void takeGroup(const std::vector<const Node*>& roots,bool merge,Options& 
         if(!g.cancel)g.finishFile(n.weight);
     }
 }
+// Best-effort selection of committed top-level items. Explorer owns the UI;
+// do not turn a shell-selection failure into a failed filesystem operation.
+static void selectShellResults(const std::vector<fs::path>& results){
+    std::map<fs::path,std::vector<fs::path>> groups;
+    for(auto& p:results)if(attr(p)!=INVALID_FILE_ATTRIBUTES&&safeParents(p))groups[p.parent_path()].push_back(p);
+    for(auto& group:groups){
+        PIDLIST_ABSOLUTE parent=nullptr;
+        if(FAILED(SHParseDisplayName(group.first.c_str(),nullptr,&parent,0,nullptr))||!parent)continue;
+        std::vector<PIDLIST_ABSOLUTE> full;std::vector<PCUITEMID_CHILD> children;
+        for(auto& p:group.second){
+            PIDLIST_ABSOLUTE item=nullptr;
+            if(SUCCEEDED(SHParseDisplayName(p.c_str(),nullptr,&item,0,nullptr))&&item){full.push_back(item);children.push_back(ILFindLastID(item));}
+        }
+        if(!children.empty())SHOpenFolderAndSelectItems(parent,static_cast<UINT>(children.size()),children.data(),0);
+        for(auto p:full)CoTaskMemFree(p);CoTaskMemFree(parent);
+    }
+}
 static int runBatch(std::vector<fs::path> raw,Mode mode,Options o={}) {
     if(raw.empty())return 2;
     std::vector<fs::path> roots;
     for(auto& p:raw){auto q=normalize(p.wstring());if(q.empty())continue;bool duplicate=false;for(auto& r:roots)if(normalizedKey(q)==normalizedKey(r)){duplicate=true;break;}if(!duplicate)roots.push_back(q);}
     if(roots.empty())return 2;
+    bool recursive=o.recursive<0?recursiveSetting():o.recursive!=0;
     if(mode==Mode::TakeOut&&!takeOptions(o,roots.size()))return 2;
     std::unique_ptr<HistoryStore> history;
     if(mode==Mode::AutoDel){try{history=std::make_unique<HistoryStore>();}catch(...){centeredMessageBox(nullptr,L"无法打开历史日志，AutoDel 未执行。",L"PackOut",MB_OK|MB_ICONERROR);return 1;}}
@@ -741,21 +816,28 @@ static int runBatch(std::vector<fs::path> raw,Mode mode,Options o={}) {
     for(auto& p:roots){
         if(g.cancel)break;if(history)g.histRoot=&g.histOp->roots.at(normalizedKey(p));bool overlap=false;for(auto& r:roots)if(normalizedKey(p)!=normalizedKey(r)&&beneath(p,r)){overlap=true;break;}
         if(overlap){g.warn(p,L"已选择上级文件夹，跳过重复任务。");continue;}
-        DWORD a=attr(p);if(!safeParents(p)||p==p.root_path()||a==INVALID_FILE_ATTRIBUTES||!(a&FILE_ATTRIBUTE_DIRECTORY)||(a&FILE_ATTRIBUTE_REPARSE_POINT)){g.err(p,L"无法读取文件夹。");if(g.histRoot){Node invalid;invalid.path=p;invalid.valid=false;std::wstring lines;historyRegister(invalid,*g.histRoot,*g.histOp,lines);history->append(lines);}continue;}
-        auto n=scan(p,g);if(g.histRoot){std::wstring lines;historyRegister(n,*g.histRoot,*g.histOp,lines);if(!lines.empty())history->append(lines);history->save(*g.histOp,*g.histRoot);}if(!n.valid)continue;g.total+=n.weight;nodes.push_back(std::move(n));
+        DWORD a=attr(p);if(!safeParents(p)||p==p.root_path()||a==INVALID_FILE_ATTRIBUTES||!(a&FILE_ATTRIBUTE_DIRECTORY)||(a&FILE_ATTRIBUTE_REPARSE_POINT)){g.err(p,L"无法读取文件夹。");if(g.histRoot){Node invalid;invalid.path=p;invalid.valid=false;std::wstring lines;g.histRoot->snapshot=true;g.histRoot->complete=false;historyRegister(invalid,*g.histRoot,*g.histOp,lines,g);history->append(lines);}continue;}
+        auto n=scan(p,g);if(g.histRoot){std::wstring lines;g.histRoot->snapshot=true;g.histRoot->complete=validTree(n)&&!g.cancel;historyRegister(n,*g.histRoot,*g.histOp,lines,g);if(g.cancel)g.histRoot->complete=false;if(!lines.empty())history->append(lines);history->save(*g.histOp,*g.histRoot);}if(!n.valid)continue;g.total+=n.weight;nodes.push_back(std::move(n));
     }
     g.start();
-    if(mode==Mode::TakeOut){if(o.merge){std::vector<const Node*> all;for(auto& n:nodes)all.push_back(&n);takeGroup(all,true,o,g,roots.front(),roots.size());}else for(auto& n:nodes)takeGroup({&n},false,o,g);}
+    if(mode==Mode::TakeOut){
+        if(o.merge){std::vector<const Node*> all;for(auto& n:nodes)all.push_back(recursive?&recursiveSource(n):&n);takeGroup(all,true,o,g,roots.front(),roots.size());}
+        else for(auto& n:nodes)takeGroup({recursive?&recursiveSource(n):&n},false,o,g,n.path);
+    }
     else for(auto& n:nodes){
         if(g.cancel)break;if(history)g.histRoot=&g.histOp->roots.at(normalizedKey(n.path));g.addDest(n.path.parent_path());
+        const auto& effective=recursive?recursiveSource(n):n;
+        bool deep=normalizedKey(effective.path)!=normalizedKey(n.path);
+        U64 failedBefore=g.failed,skippedBefore=g.skipped;
+        g.deferDirRemoval=deep&&mode==Mode::AutoDel;
         const Node* same=nullptr;
-        for(auto& c:n.children){
+        for(auto& c:effective.children){
             if(g.cancel)break;auto target=n.path.parent_path()/c.path.filename();
             if(normalizedKey(target)==normalizedKey(n.path)){same=&c;continue;}
             packNode(c,target,mode,o,g,roots);
         }
         if(same&&!g.cancel&&same->valid){
-            if(mode==Mode::AutoDel&&same->dir()){
+            if(mode==Mode::AutoDel&&same->dir()&&!deep){
                 g.sameNameRoot=n.path;packNode(*same,n.path,mode,o,g,roots);g.sameNameRoot.clear();
             }else{
                 // Copy cannot put its output back into the source. A same-name
@@ -770,12 +852,20 @@ static int runBatch(std::vector<fs::path> raw,Mode mode,Options o={}) {
                 }
             }
         }
-        if(mode==Mode::AutoDel&&!g.cancel&&!RemoveDirectoryW(longPath(n.path).c_str())&&GetLastError()!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(GetLastError()));
+        if(mode==Mode::AutoDel&&!g.cancel){
+            if(deep){
+                // Preserve the whole wrapper chain on any incomplete operation.
+                if(g.failed==failedBefore&&g.skipped==skippedBefore&&validTree(n))removeOriginalDirs(n,g);
+            }else if(!RemoveDirectoryW(longPath(n.path).c_str())&&GetLastError()!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(GetLastError()));
+        }
+        g.deferDirRemoval=false;
     }
     if(history){
         std::wstring lines;for(auto& kv:g.histOp->roots){auto& r=kv.second;for(auto& fv:r.files){auto& f=fv.second;if(f.state==L'N'){f.state=g.cancel?L'C':L'F';f.error=g.cancel?L"未处理：操作已取消。":L"未处理：上级目录操作失败或跳过。";lines+=HistoryStore::fileLine(*g.histOp,r,f);}}lines+=HistoryStore::rootLine(*g.histOp,r);}
         if(!lines.empty())history->append(lines);
     }
-    return g.finish(o.report);
+    int result=g.finish(o.report);
+    if(o.shellSelect&&result==0&&!g.cancel)try{selectShellResults(g.results);}catch(...){}
+    return result;
 }
 static int runFolder(const std::wstring& p,Mode m){return runBatch({fs::path(p)},m);}

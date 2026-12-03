@@ -2,9 +2,11 @@
 static U64 historyCount(const HistoryRoot& r,wchar_t state){U64 n=0;for(auto& v:r.files)if(v.second.state==state)++n;return n;}
 static U64 historyPending(const HistoryRoot& r){return historyCount(r,L'S');}
 static bool historyUncertain(const HistoryRoot& r){return historyCount(r,L'P')||historyCount(r,L'Q');}
-static bool historyRootDone(const HistoryRoot& r){return historyCount(r,L'U')&&!historyPending(r)&&!historyUncertain(r);}
+static bool historyNeedsFinalize(const HistoryRoot& r){return r.snapshot&&!r.finalized&&historyCount(r,L'U')&&!historyPending(r)&&!historyUncertain(r);}
+static bool historyActionable(const HistoryRoot& r){return historyPending(r)||historyNeedsFinalize(r);}
+static bool historyRootDone(const HistoryRoot& r){return historyCount(r,L'U')&&!historyPending(r)&&!historyUncertain(r)&&!historyNeedsFinalize(r);}
 static bool historyOperationDone(const HistoryOperation& o){
-    bool any=false;for(auto& v:o.roots){auto& r=v.second;any|=historyCount(r,L'U')!=0;if(historyPending(r)||historyUncertain(r))return false;}return any;
+    bool any=false;for(auto& v:o.roots){auto& r=v.second;any|=historyCount(r,L'U')!=0;if(historyPending(r)||historyUncertain(r)||historyNeedsFinalize(r))return false;}return any;
 }
 static const wchar_t* historyStatus(wchar_t s){
     switch(s){case L'S':return L"SUCCESS";case L'F':return L"FAILED";case L'D':return L"DUPLICATE";case L'K':return L"SKIPPED";case L'U':return L"RESTORED";case L'C':return L"CANCELLED";case L'P':case L'Q':return L"UNKNOWN";default:return L"NOT_PROCESSED";}
@@ -20,6 +22,65 @@ static bool packInParents(const fs::path& output,const fs::path& target){
     }
     return safeParents(target);
 }
+static bool restoreSnapshotDirs(HistoryRoot& r,Progress& g){
+    if(!r.snapshot||!r.complete)return false;
+    for(auto& fv:r.files)if(fv.second.state!=L'U')return false;
+    for(auto& d:r.directories){
+        if(g.cancel||!beneath(d,r.source))return false;
+        if(normalizedKey(d)==normalizedKey(r.source))continue;
+        auto rel=d.lexically_relative(r.source);
+        if(rel.empty()||rel.is_absolute()||!packInParents(r.output,r.output/rel/L".PackIn-directory-check"))return false;
+    }return true;
+}
+static bool verifySnapshot(HistoryRoot& r,Progress& g){
+    if(!r.snapshot||!r.complete||!restoreSnapshotDirs(r,g)||g.cancel)return false;
+    auto n=scan(r.output,g);
+    if(!validTree(n)||g.cancel)return false;
+    std::set<std::wstring> dirs,files;
+    std::map<std::wstring,const HistoryFile*> expected;
+    for(auto& d:r.directories)dirs.insert(d.lexically_relative(r.source).wstring());
+    for(auto& fv:r.files){auto& f=fv.second;if(!f.originalHashed||f.state!=L'U')return false;expected.emplace(f.source.lexically_relative(r.source).wstring(),&f);}
+    std::vector<const Node*> todo{&n};
+    while(!todo.empty()){
+        if(g.cancel)return false;
+        auto* x=todo.back();todo.pop_back();auto rel=x->path.lexically_relative(r.output).wstring();
+        if(x->dir()){
+            if(!dirs.erase(rel))return false;
+            for(auto& c:x->children)todo.push_back(&c);
+        }else{
+            auto it=expected.find(rel);if(it==expected.end()||!files.insert(rel).second||!safeParents(x->path)||!noExtraStreams(x->path))return false;
+            auto& f=*it->second;Handle h(openRead(x->path));Hash k{};BY_HANDLE_FILE_INFORMATION before{},after{};
+            if(!h.ok()||!identity(h.h,before)||!hashFile(h.h,k,g)||!identity(h.h,after)||!unchanged(before,after)||k.size!=f.originalSize||k.lo!=f.originalLo||k.hi!=f.originalHi)return false;
+        }
+    }
+    return !g.cancel&&dirs.empty()&&files.size()==expected.size();
+}
+static bool otherHistoryNeeds(const HistoryStore& store,const HistoryFile& f){
+    for(auto& ov:store.operations)for(auto& rv:ov.second.roots)for(auto& fv:rv.second.files){
+        auto& x=fv.second;if(&x!=&f&&(x.state==L'S'||x.state==L'P'||x.state==L'Q')&&!x.dest.empty()&&normalizedKey(x.dest)==normalizedKey(f.dest))return true;
+    }return false;
+}
+static void finalizePackIn(HistoryStore& store,HistoryOperation& o,HistoryRoot& r,Progress& g){
+    if(!historyNeedsFinalize(r)||g.cancel)return;
+    bool equal=verifySnapshot(r,g);if(g.cancel)return;
+    if(equal){
+        int choice=links(g.wnd,L"恭喜",L"恭喜你！"+r.source.filename().wstring()+L"目录PackIn后和原目录完全一致。",L"",{L"什么也不做",L"删除PackOut的文件"});
+        if(choice==1){
+            // Delete only files actually moved by this AutoDel record, and
+            // recheck them against the restored bytes under locked handles.
+            // Never delete a duplicate target or a path still needed by another history record.
+            for(auto& fv:r.files){
+                auto& f=fv.second;if(g.cancel)break;
+                auto target=r.output/f.source.lexically_relative(r.source);
+                if(f.state!=L'U'||f.dest.empty()||!beneath(f.dest,r.source.parent_path())||!beneath(target,r.output)||
+                    otherHistoryNeeds(store,f)||!noExtraStreams(target)||!removeVerified(f.dest,target,nullptr,g,true))
+                    g.warn(f.dest,L"无法确认PackOut文件可安全删除，已保留。");
+            }
+        }
+    }
+    // Closing the congratulation dialog also keeps the PackOut copies.
+    r.finalized=true;store.save(o,r);
+}
 using PackInSelection=std::set<std::pair<std::wstring,std::wstring>>;
 static int executePackIn(HistoryStore& store,const PackInSelection& selected){
     Progress g(Mode::PackIn);if(!g.create())return 1;g.history=&store;g.undoing=true;
@@ -30,7 +91,7 @@ static int executePackIn(HistoryStore& store,const PackInSelection& selected){
     for(auto* o:ops){
         if(g.cancel)break;
         for(auto& rv:o->roots){
-            if(g.cancel)break;auto& r=rv.second;if(!selected.count({o->id,rv.first})||!historyPending(r))continue;
+            if(g.cancel)break;auto& r=rv.second;if(!selected.count({o->id,rv.first})||!historyActionable(r))continue;
             g.histOp=o;g.histRoot=&r;
             if(!r.source.is_absolute()||r.source==r.source.root_path()||!safeParents(r.source)){g.err(r.source,L"原父目录不可用。");continue;}
             if(r.output.empty()){
@@ -56,13 +117,14 @@ static int executePackIn(HistoryStore& store,const PackInSelection& selected){
                 }else if(attr(target)!=INVALID_FILE_ATTRIBUTES||!missing(GetLastError())){
                     g.err(target,L"恢复目标已存在或无法访问，不覆盖。");
                 }else{
-                    Node n;n.path=f.dest;n.size=f.size;n.weight=f.size;ok=transfer(n,target,Mode::AutoDel,false,g);
+                    Node n;n.path=f.dest;n.size=f.size;n.weight=f.size;ok=transfer(n,target,Mode::PackIn,false,g);
                 }
                 if(ok){++g.success;f.state=L'U';f.error.clear();}
                 else{f.state=L'S';f.error=g.log.substr(before);if(f.error.empty())f.error=g.cancel?L"撤销已取消。":L"恢复未完成。";}
                 store.save(*o,r,f);g.histFile=nullptr;
                 if(!g.cancel)g.finishFile(f.size);
             }
+            g.histFile=nullptr;finalizePackIn(store,*o,r,g);
         }
     }
     g.histOp=nullptr;g.histRoot=nullptr;g.histFile=nullptr;
@@ -125,6 +187,7 @@ struct PackInDetail {
             std::wstring suffix=comparable?original.substr(prefix.size()):L"";
             auto* src=add(left,TVI_ROOT,original,0,comparable?prefix:L"",suffix);
             auto* dst=add(right,TVI_ROOT,parent.wstring());pair(src,dst);Branches l,rp;
+            for(auto& dir:r.directories)if(normalizedKey(dir)!=normalizedKey(r.source))addPath(left,src,dir.lexically_relative(r.source),0,l);
             for(auto& fv:r.files){
                 auto& f=fv.second;auto rel=f.source.lexically_relative(r.source);
                 auto* a=addPath(left,src,rel,f.state,l);
@@ -260,8 +323,8 @@ struct PackInWindow {
         return CallWindowProcW(d->originalTreeProc,w,m,wp,lp);
     }
     std::vector<HistoryRoot*> selectable(const Row& row){
-        std::vector<HistoryRoot*> v;if(row.root){if(historyPending(*row.root))v.push_back(row.root);}
-        else for(auto& x:row.op->roots)if(historyPending(x.second))v.push_back(&x.second);return v;
+        std::vector<HistoryRoot*> v;if(row.root){if(historyActionable(*row.root))v.push_back(row.root);}
+        else for(auto& x:row.op->roots)if(historyActionable(x.second))v.push_back(&x.second);return v;
     }
     std::pair<std::wstring,std::wstring> key(const Row& row,const HistoryRoot& r){return {row.op->id,normalizedKey(r.source)};}
     int state(const Row& row){
@@ -269,9 +332,9 @@ struct PackInWindow {
         return !n?1:n==v.size()?2:3;
     }
     void sync(){
-        U64 count=0,files=0;for(auto& k:selected){auto oi=store.operations.find(k.first);if(oi==store.operations.end())continue;auto ri=oi->second.roots.find(k.second);if(ri!=oi->second.roots.end()&&historyPending(ri->second)){++count;files+=historyPending(ri->second);}}
+        U64 count=0,files=0;for(auto& k:selected){auto oi=store.operations.find(k.first);if(oi==store.operations.end())continue;auto ri=oi->second.roots.find(k.second);if(ri!=oi->second.roots.end()&&historyActionable(ri->second)){++count;files+=historyPending(ri->second);}}
         for(auto& row:rows){TVITEMW i{};i.mask=TVIF_STATE;i.hItem=row.item;i.stateMask=TVIS_STATEIMAGEMASK;i.state=INDEXTOSTATEIMAGEMASK(state(row));SendMessageW(tree,TVM_SETITEMW,0,reinterpret_cast<LPARAM>(&i));}
-        SetWindowTextW(summary,(L"已选择 "+std::to_wstring(count)+L" 个文件夹，共 "+std::to_wstring(files)+L" 个待恢复文件").c_str());EnableWindow(execute,files!=0&&!busy);InvalidateRect(tree,nullptr,TRUE);
+        SetWindowTextW(summary,(L"已选择 "+std::to_wstring(count)+L" 个文件夹，共 "+std::to_wstring(files)+L" 个待恢复文件").c_str());EnableWindow(execute,count!=0&&!busy);InvalidateRect(tree,nullptr,TRUE);
     }
     void toggle(Row& row){
         if(busy)return;auto v=selectable(row);bool check=state(row)!=2;for(auto* r:v){auto k=key(row,*r);if(check)selected.insert(k);else selected.erase(k);}sync();

@@ -46,6 +46,25 @@ try {
     try{Run @('--autodel','--conflict=replace',"--report=$Output\nested-locked.txt",$a) 1}finally{$lock.Dispose()}
     Check ((Get-Content "$a\locked.txt" -Raw) -eq 'outer') 'failed outer file never overwritten'
     Check ((Get-Content "$a\locked (1).txt" -Raw) -eq 'inner') 'inner file preserved by rename'
+    $a=Join-Path $root 'recursive\Folder'
+    Put "$a\Folder1\Folder2\1.txt" 'one';Put "$a\Folder1\Folder2\Folder3\2.txt" 'two'
+    [void][IO.Directory]::CreateDirectory("$a\Folder1\Folder2\Empty")
+    Run @('--autodel','--recursive-target',$a)
+    Check (!(Test-Path -LiteralPath $a)) 'recursive AutoDel removes outer wrapper'
+    Check ((Get-Content "$root\recursive\1.txt" -Raw) -eq 'one') 'recursive file placed above outer root'
+    Check ((Get-Content "$root\recursive\Folder3\2.txt" -Raw) -eq 'two') 'recursive keeps branch hierarchy'
+    Check (Test-Path -LiteralPath "$root\recursive\Empty") 'recursive preserves empty directory'
+    $a=Join-Path $root 'recursive-locked\Folder'
+    Put "$a\Folder1\Folder2\locked.txt" 'locked';Put "$a\Folder1\Folder2\Sub\good.txt" 'good'
+    $lock=[IO.File]::Open("$a\Folder1\Folder2\locked.txt",[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try{Run @('--autodel','--recursive-target',"--report=$Output\recursive-locked.txt",$a) 1}finally{$lock.Dispose()}
+    Check (Test-Path -LiteralPath "$a\Folder1\Folder2\locked.txt") 'recursive failed file retains wrapper chain'
+    Check (Test-Path -LiteralPath "$a\Folder1\Folder2\Sub") 'recursive failure retains old directory structure'
+    Check ((Get-Content "$root\recursive-locked\Sub\good.txt" -Raw) -eq 'good') 'recursive other file succeeds'
+    $a=Join-Path $root 'recursive-copy\Folder';Put "$a\Folder1\Folder2\1.txt" 'one';Put "$a\Folder1\Folder2\Sub\2.txt" 'two'
+    Run @('--copy','--recursive-target',$a)
+    Check (Test-Path -LiteralPath "$a\Folder1\Folder2\Sub\2.txt") 'recursive Copy retains original'
+    Check ((Get-Content "$root\recursive-copy\1.txt" -Raw) -eq 'one') 'recursive Copy output above outer root'
     $a=Join-Path $root 'duplicate\A'
     Put "$a\same.txt" 'equal';Put "$root\duplicate\same.txt" 'equal';Put "$a\diff.txt" 'new';Put "$root\duplicate\diff.txt" 'old'
     Run @('--autodel','--conflict=dedup',$a)

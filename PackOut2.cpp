@@ -342,7 +342,7 @@ static int comServer(){
             pump();
             if(!shellJobs.empty()){
                 auto job=std::move(shellJobs.front());shellJobs.pop_front();
-                try{runBatch(std::move(job.paths),job.mode);}catch(const std::exception&){showError(L"无法完成文件操作",L"文件操作已停止。");}
+                try{Options o;o.shellSelect=true;runBatch(std::move(job.paths),job.mode,o);}catch(const std::exception&){showError(L"无法完成文件操作",L"文件操作已停止。");}
                 idle=GetTickCount64();continue;
             }
             if(shellObjects>0||serverLocks>0)idle=GetTickCount64();
@@ -373,6 +373,8 @@ static int cli(int argc,LPWSTR* argv){
         else if(arg.rfind(L"--report=",0)==0)o.report=arg.substr(9);
         else if(arg==L"--dedup"){o.dedup=true;o.configured=true;}
         else if(arg==L"--merge"){o.merge=true;o.configured=true;}
+        else if(arg==L"--recursive-target")o.recursive=1;
+        else if(arg==L"--no-recursive-target")o.recursive=0;
         else if(arg.rfind(L"--name=",0)==0){auto v=arg.substr(7);if(v==L"original")o.naming=0;else if(v==L"shallow")o.naming=1;else if(v==L"path")o.naming=2;else return 2;o.configured=true;}
         else if(arg.rfind(L"--pattern=",0)==0){o.pattern=arg.substr(10);o.configured=true;}
         else if(arg.rfind(L"--separator=",0)==0){o.sep=arg.substr(12);o.configured=true;}
@@ -414,10 +416,12 @@ static void prompt() { output(L">", 14); }
 static void settings() {
     for (;;) {
         output(L"PackOut v2.2.0\n\n设置\n\n", 10);
-        output(L"1=安装右键菜单（所有用户）\n2=卸载右键菜单（所有用户）\n0=返回\n\n");
+        output(L"0=返回\n1=安装右键菜单（所有用户）\n2=卸载右键菜单（所有用户）\n");
+        output(std::wstring(L"3=当前为")+(recursiveSetting()?L"开":L"关")+L"：设置PackOut的操作目标为递归中第一个包含多个项目的文件夹\n\n");
         prompt();
         std::wstring c = input();
         if (c == L"0" || c.empty()) return;
+        if (c == L"3") {DWORD err=setRecursiveSetting(!recursiveSetting());if(err)showError(L"无法修改设置",errorText(err));continue;}
         if (c == L"1" || c == L"2") {
             DWORD error = requestMenuChange(c == L"1");
             bool ok = error == ERROR_SUCCESS;
@@ -431,7 +435,7 @@ static int interactive(bool forceNewConsole = false) {
     if (!openConsole()) return 1;
     SetConsoleTitleW(L"PackOut 2.2.0");
     output(L"PackOut v2.2.0\n", 10);
-    output(L"by IQ Online Studio, github.com/iqonli\n\n");
+    output(L"by IQ Online Studio, github.com/iqonli/PackOut\n\n");
     output(L"拆散指定文件夹，将内容移至上一级目录。\n\n");
     for (;;) {
         output(L"0=退出\n1=AutoDel 移动内容，删除空文件夹\n"

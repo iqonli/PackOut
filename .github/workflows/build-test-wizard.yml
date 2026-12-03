@@ -19,21 +19,14 @@ jobs:
       - name: Compile standalone wizard
         shell: cmd
         run: cl /nologo /std:c++17 /EHsc /utf-8 /O2 /MT tests\PackOutTestWizard.cpp /Fe:PackOutTestWizard.exe /link /SUBSYSTEM:WINDOWS
-      - name: Find latest successful PackOut build
-        id: latest
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $run = gh api "repos/iqonli/PackOut/actions/workflows/build.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id'
-          if ($LASTEXITCODE -ne 0 -or "$run" -notmatch '^\d+$') { throw 'No successful PackOut build found' }
-          "run_id=$run" >> $env:GITHUB_OUTPUT
-      - uses: actions/download-artifact@v4
+      - uses: ilammy/msvc-dev-cmd@v1
         with:
-          name: PackOut2-x64
-          run-id: ${{ steps.latest.outputs.run_id }}
-          github-token: ${{ github.token }}
-          path: bundle
+          arch: x64
+      - name: Compile matching x64 PackOut
+        shell: cmd
+        run: |
+          mkdir bundle
+          cl /nologo /std:c++17 /EHsc /utf-8 /O2 /MT PackOut2.cpp /Fe:bundle\PackOut2-x64.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
       - name: Prepare test package
         shell: pwsh
         run: |

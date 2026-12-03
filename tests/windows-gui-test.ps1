@@ -479,7 +479,11 @@ try{
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             Capture '17-packin-confirm' $confirm
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
+            $congrats=Window $p '恭喜' 'Music目录PackIn后和原目录完全一致'
+            Capture '17b-packin-equal' $congrats
+            UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (!(Test-Path -LiteralPath "$root\packin\01 (1).flac")) 'verified original moved file removed only on approval'
             Check ([IO.File]::Exists("$root\packin\Music (PackIn) (1)\01.flac")) 'restore original name and unique directory'
             Check (([IO.File]::ReadAllText("$root\packin\Music (PackIn) (1)\Album\02.flac")) -eq 'nested audio') 'restore original hierarchy'
             Check (([IO.File]::ReadAllText("$root\packin\01.flac")) -eq 'old audio') 'existing destination untouched'
@@ -508,10 +512,12 @@ try{
             Click $h (Id $h 303)
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
+            $congrats=Window $p '恭喜' 'Videos目录PackIn后和原目录完全一致'
+            UiPhysicalClick $congrats (UiFind $congrats '什么也不做' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
             Check (([IO.File]::ReadAllText("$root\packin\Videos (PackIn)\video.mp4")) -eq 'original video') 'retry uses previous restore directory'
             Check (!(Test-Path -LiteralPath "$root\packin\Videos (PackIn) (1)")) 'retry does not create another directory'
-            Check (!(Test-Path -LiteralPath "$root\packin\video.mp4")) 'successful undo moves rather than copies'
+            Check (([IO.File]::ReadAllText("$root\packin\video.mp4")) -eq 'original video') 'keep option retains PackOut file'
             Check (!(Test-Path -LiteralPath $log)) 'fully restored batch deletes last history.log'
             Capture '20-packin-empty' $h
             Check ([GUI]::Close($h)) 'close PackIn'
@@ -529,14 +535,15 @@ try{
             $modified=Window $p 'PackOut - PackIn' '文件已修改'
             UiPhysicalClick $modified (UiFind $modified '强制继续' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
-            Check (([IO.File]::ReadAllText("$root\packin-force\Force (PackIn)\force.txt")) -eq 'after') 'force moves current modified bytes'
-            Check (!(Test-Path -LiteralPath "$root\packin-force\force.txt")) 'force removes current source'
+            Check (([IO.File]::ReadAllText("$root\packin-force\Force (PackIn)\force.txt")) -eq 'after') 'force copies current modified bytes'
+            Check (([IO.File]::ReadAllText("$root\packin-force\force.txt")) -eq 'after') 'modified source retained without equality approval'
             Check (!(Test-Path -LiteralPath $log)) 'force success deletes completed record'
             Check ([GUI]::Close($h)) 'close forced PackIn'
             EndProcess $p
             $a=Join-Path $root 'packin-nested\A'
             for($i=0;$i -lt 32;$i++){Put "$a\A\Sub\f$i.txt" "value$i"}
             Put "$a\outer.txt" 'outer'
+            [void][IO.Directory]::CreateDirectory("$a\A\Empty")
             $move=Launch @('--autodel',$a);EndProcess $move
             $p=Launch @('--undo')
             $h=Window $p 'PackOut - PackIn' '历史记录'
@@ -551,11 +558,35 @@ try{
             Click $h (Id $h 303)
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
+            $congrats=Window $p '恭喜' 'A目录PackIn后和原目录完全一致'
+            UiPhysicalClick $congrats (UiFind $congrats '什么也不做' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (Test-Path -LiteralPath "$root\packin-nested\A (PackIn)\A\Empty") 'empty original directory restored'
             Check (([IO.File]::ReadAllText("$root\packin-nested\A (PackIn)\A\Sub\f31.txt")) -eq 'value31') 'same-name PackIn restores original depth'
             Check (([IO.File]::ReadAllText("$root\packin-nested\A (PackIn)\outer.txt")) -eq 'outer') 'same-name PackIn restores outer file'
             Check (!(Test-Path -LiteralPath $log)) 'same-name batch removed after undo'
             Check ([GUI]::Close($h)) 'close nested PackIn'
+            EndProcess $p
+            $a=Join-Path $root 'packin-recursive\Folder'
+            Put "$a\Folder1\Folder2\1.txt" 'one';Put "$a\Folder1\Folder2\Folder3\2.txt" 'two'
+            [void][IO.Directory]::CreateDirectory("$a\Folder1\Folder2\Empty")
+            $move=Launch @('--autodel','--recursive-target',$a);EndProcess $move
+            Check (!(Test-Path -LiteralPath $a)) 'recursive wrapper removed'
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            TreeKey (Id $h 301) 32
+            Click $h (Id $h 303)
+            $confirm=Window $p 'PackOut - PackIn' 'CHECK'
+            UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
+            $congrats=Window $p '恭喜' 'Folder目录PackIn后和原目录完全一致'
+            Capture '24-packin-recursive-equal' $congrats
+            UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件' 'Pane')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (([IO.File]::ReadAllText("$root\packin-recursive\Folder (PackIn)\Folder1\Folder2\Folder3\2.txt")) -eq 'two') 'recursive full original hierarchy restored'
+            Check (Test-Path -LiteralPath "$root\packin-recursive\Folder (PackIn)\Folder1\Folder2\Empty") 'recursive empty directory restored'
+            Check (!(Test-Path -LiteralPath "$root\packin-recursive\1.txt")) 'recursive approved cleanup deletes output file'
+            Check (!(Test-Path -LiteralPath $log)) 'recursive history completed'
+            Check ([GUI]::Close($h)) 'close recursive PackIn'
             EndProcess $p
             $a=Join-Path $root 'packin-clear\A';Put "$a\keep.txt" 'keep'
             $move=Launch @('--autodel',$a);EndProcess $move

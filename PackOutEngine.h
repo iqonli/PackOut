@@ -126,7 +126,7 @@ struct InputDialog {
     void update() {
         value=getText(edit);std::wstring p;
         if(pattern){p=L"Music.flac";for(U64 n:{1ULL,2ULL,34ULL,567ULL})p+=L"\r\n"+renderName(value,L"Music",n)+L".flac";}
-        else p=L"Music/Album/01.flac\r\n→ Music"+value+L"Album"+value+L"01.flac\r\n\r\nPictures/tag/01.png\r\n→ Pictures"+value+L"tag"+value+L"01.png";
+        else p=L"Music/Album/01.flac → Music"+value+L"Album"+value+L"01.flac\r\nPictures/tag/01.png → Pictures"+value+L"tag"+value+L"01.png";
         SetWindowTextW(preview,p.c_str());EnableWindow(ok,pattern?templateValid(value):separatorValid(value));
     }
     static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
@@ -138,12 +138,24 @@ struct InputDialog {
             d->edit=control(w,L"EDIT",d->value,WS_TABSTOP|ES_AUTOHSCROLL,14,37,402,26,10,WS_EX_CLIENTEDGE);
             SendMessageW(d->edit,EM_LIMITTEXT,512,0);
             int y=75;
-            if(d->pattern){control(w,L"STATIC",L"%filename%    文件名（不含扩展名）\r\n%index%       1 2 34 567\r\n%index00%     01 02 34 567\r\n%index000%    001 002 034 567",0,14,y,402,82);y+=88;}
+            if(d->pattern){
+                // A read-only multiline edit expands real tabs using one common tab stop.
+                HWND help=control(w,L"EDIT",L"",ES_MULTILINE|ES_READONLY|ES_LEFT,14,y,402,82);
+                int tab=76;SendMessageW(help,EM_SETTABSTOPS,1,reinterpret_cast<LPARAM>(&tab));
+                SetWindowTextW(help,L"%filename%\t文件名（不含扩展名）\r\n%index%\t1 2 34 567\r\n%index00%\t01 02 34 567\r\n%index000%\t001 002 034 567");
+                y+=88;
+            }
             control(w,L"STATIC",L"预览",0,14,y,402,21);
-            d->preview=control(w,L"STATIC",L"",SS_LEFT,14,y+23,402,100);
-            control(w,L"BUTTON",L"上一步",WS_TABSTOP,174,y+132,76,26,11);
-            d->ok=control(w,L"BUTTON",L"确定",WS_TABSTOP|BS_DEFPUSHBUTTON,256,y+132,76,26,IDOK);
-            control(w,L"BUTTON",L"取消",WS_TABSTOP,338,y+132,76,26,IDCANCEL);d->update();return 0;
+            d->preview=control(w,L"STATIC",L"",SS_LEFT,14,y+23,402,d->pattern?100:66);
+            int by=y+(d->pattern?132:100);
+            control(w,L"BUTTON",L"上一步",WS_TABSTOP,256,by,76,26,11);
+            d->ok=control(w,L"BUTTON",L"确定",WS_TABSTOP|BS_DEFPUSHBUTTON,338,by,76,26,IDOK);
+            d->update();return 0;
+        }
+        if(msg==WM_CTLCOLORSTATIC){
+            HDC dc=reinterpret_cast<HDC>(wp);
+            SetTextColor(dc,GetSysColor(COLOR_BTNTEXT));SetBkColor(dc,GetSysColor(COLOR_BTNFACE));
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
         }
         if(msg==WM_COMMAND){if(LOWORD(wp)==10&&HIWORD(wp)==EN_CHANGE&&d->preview)d->update();
             else if(LOWORD(wp)==IDOK&&IsWindowEnabled(d->ok)){d->result=1;DestroyWindow(w);}
@@ -153,7 +165,7 @@ struct InputDialog {
     }
     int run(bool p,std::wstring& v) {
         pattern=p;value=v;WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.Input";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
-        RECT r{0,0,uiScale(430),uiScale(p?334:246)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
+        RECT r{0,0,uiScale(430),uiScale(p?334:212)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
         wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,L"PackOut.Input",L"重命名",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
         if(!wnd)return -1;SetForegroundWindow(wnd);SetFocus(edit);MSG m;
         while(IsWindow(wnd)&&GetMessageW(&m,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&m)){TranslateMessage(&m);DispatchMessageW(&m);}

@@ -213,6 +213,9 @@ try{
         UiCheck $h '若文件完全相同，仅保留第一个，其他跳过'
         UiClick $h '相对路径/文件名'
         $h=Window $p '重命名' '设置路径分隔符'
+        Check (([GUI]::GetDlgItem($h,2)) -eq [IntPtr]::Zero) 'separator settings has no Cancel button'
+        [void](FindChild $h 'Music/Album/01.flac → Music_Album_01.flac')
+        [void](FindChild $h 'Pictures/tag/01.png → Pictures_tag_01.png')
         Capture '06-separator-default' $h
         Check ([GUI]::SetText((Id $h 10),'-')) 'edit separator'
         Start-Sleep -Milliseconds 100
@@ -235,6 +238,8 @@ try{
         $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
         UiClick $h '原文件名，有同名文件时重命名'
         $h=Window $p '重命名' '设置重命名内容'
+        Check (([GUI]::GetDlgItem($h,2)) -eq [IntPtr]::Zero) 'rename settings has no Cancel button'
+        [void](FindChild $h ("%index%`t1 2 34 567"))
         Capture '08-rename-default' $h
         Check ([GUI]::SetText((Id $h 10),'%filename%')) 'invalid template entered'
         Start-Sleep -Milliseconds 100
@@ -300,6 +305,19 @@ try{
         Check ([GUI]::Close($h)) 'close naming via titlebar'
         EndProcess $p 2
         Check (!(Test-Path -LiteralPath "$root\close\A (TakeOut)")) 'no output created'
+    }
+    Case 'Close editable TakeOut settings via titlebar' {
+        foreach($kind in @('原文件名，有同名文件时重命名','相对路径/文件名')){
+            $a=Join-Path $root ('close-settings\A'+[guid]::NewGuid().ToString('N'));Put "$a\one.txt" 'one'
+            $p=Launch @('--takeout',$a)
+            $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
+            UiClick $h $kind
+            $h=Window $p '重命名'
+            Check (([GUI]::GetDlgItem($h,2)) -eq [IntPtr]::Zero) 'no Cancel button in editable dialog'
+            Check ([GUI]::Close($h)) 'close editable dialog via titlebar'
+            EndProcess $p 2
+            Check (!(Test-Path -LiteralPath ($a+' (TakeOut)'))) 'cancel does not create output'
+        }
     }
     Case 'Error report: inaccessible source' {
         $p=Launch @('--copy',"$root\does-not-exist")

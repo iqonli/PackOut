@@ -71,23 +71,134 @@ static int executePackIn(HistoryStore& store,const PackInSelection& selected){
     return g.finish({});
 }
 struct PackInDetail {
-    HWND wnd{},edit{};std::wstring content;
+    struct Entry {
+        HTREEITEM item=nullptr; std::wstring label,prefix,suffix; wchar_t status=0;
+        std::vector<Entry*> peers;
+    };
+    HWND wnd{},left{},right{},edit{}; HFONT boldFont=nullptr;
+    HistoryOperation* op=nullptr; HistoryRoot* only=nullptr;
+    std::wstring content,counts; std::deque<Entry> entries; bool syncing=false;
+    ~PackInDetail(){if(IsWindow(wnd))DestroyWindow(wnd);if(boldFont)DeleteObject(boldFont);}
+    static COLORREF statusColor(wchar_t state){
+        if(state==L'S'||state==L'U')return RGB(0,128,0);
+        if(state==L'F')return RGB(192,0,0);
+        if(state==L'P'||state==L'Q')return RGB(184,153,0);
+        return GetSysColor(COLOR_WINDOWTEXT);
+    }
+    Entry* add(HWND tree,HTREEITEM parent,const std::wstring& label,wchar_t status=0,const std::wstring& prefix={},const std::wstring& suffix={}){
+        entries.push_back({nullptr,label,prefix,suffix,status,{}});auto& e=entries.back();
+        TVINSERTSTRUCTW t{};t.hParent=parent;t.hInsertAfter=TVI_LAST;t.item.mask=TVIF_TEXT|TVIF_PARAM;
+        t.item.pszText=const_cast<wchar_t*>(e.label.c_str());t.item.lParam=reinterpret_cast<LPARAM>(&e);
+        if(!suffix.empty()){t.item.mask|=TVIF_STATE;t.item.stateMask=TVIS_BOLD;t.item.state=TVIS_BOLD;}
+        e.item=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_INSERTITEMW,0,reinterpret_cast<LPARAM>(&t)));return &e;
+    }
+    using Branches=std::map<std::wstring,Entry*>;
+    Entry* addPath(HWND tree,Entry* base,const fs::path& rel,wchar_t status,Branches& branches){
+        auto p=base;fs::path key;
+        for(auto it=rel.begin();it!=rel.end();++it){
+            if(*it==L"."||*it==L"..")return nullptr;
+            key/=*it;auto k=normalizedKey(key);auto last=std::next(it)==rel.end();
+            auto found=branches.find(k);
+            if(found!=branches.end()){p=found->second;if(last&&status)p->status=status;}
+            else {p=add(tree,p->item,it->wstring(),last?status:0);branches[k]=p;}
+        }return p==base?nullptr:p;
+    }
+    static void pair(Entry* a,Entry* b){if(a&&b){a->peers.push_back(b);b->peers.push_back(a);}}
+    void fill(){
+        if(!op)return;
+        SendMessageW(left,WM_SETREDRAW,FALSE,0);SendMessageW(right,WM_SETREDRAW,FALSE,0);
+        for(auto& rv:op->roots){
+            auto& r=rv.second;if(only&&only!=&r)continue;
+            auto parent=r.source.parent_path();auto original=r.source.wstring(),prefix=parent.wstring();
+            // AutoDel always sends each root's children to that root's parent.
+            // If a history entry does not satisfy that invariant, show plain text instead.
+            bool comparable=!parent.empty()&&r.source!=parent&&original.size()>prefix.size()&&normalizedKey(fs::path(original.substr(0,prefix.size())))==normalizedKey(parent);
+            for(auto& fv:r.files){auto& f=fv.second;if(!f.dest.empty()&&!beneath(f.dest,parent))comparable=false;}
+            std::wstring suffix=comparable?original.substr(prefix.size()):L"";
+            auto* src=add(left,TVI_ROOT,original,0,comparable?prefix:L"",suffix);
+            auto* dst=add(right,TVI_ROOT,parent.wstring());pair(src,dst);Branches l,rp;
+            for(auto& fv:r.files){
+                auto& f=fv.second;auto rel=f.source.lexically_relative(r.source);
+                auto* a=addPath(left,src,rel,f.state,l);
+                // Only confirmed results are displayed on the right. Failed or
+                // interrupted attempts are in the original tree and Log.
+                if(f.state!=L'S'&&f.state!=L'D'&&f.state!=L'U')continue;
+                if(f.dest.empty()||!beneath(f.dest,parent))continue;
+                auto* b=addPath(right,dst,f.dest.lexically_relative(parent),f.state,rp);pair(a,b);
+            }
+            SendMessageW(left,TVM_EXPAND,TVE_EXPAND,reinterpret_cast<LPARAM>(src->item));
+            SendMessageW(right,TVM_EXPAND,TVE_EXPAND,reinterpret_cast<LPARAM>(dst->item));
+            // Expand nested branches too, so the initial comparison is visible.
+            for(auto& b:l)SendMessageW(left,TVM_EXPAND,TVE_EXPAND,reinterpret_cast<LPARAM>(b.second->item));
+            for(auto& b:rp)SendMessageW(right,TVM_EXPAND,TVE_EXPAND,reinterpret_cast<LPARAM>(b.second->item));
+        }
+        SendMessageW(left,WM_SETREDRAW,TRUE,0);SendMessageW(right,WM_SETREDRAW,TRUE,0);
+        InvalidateRect(left,nullptr,TRUE);InvalidateRect(right,nullptr,TRUE);
+    }
+    LRESULT draw(HWND tree,NMTVCUSTOMDRAW* d){
+        auto stage=d->nmcd.dwDrawStage;
+        if(stage==CDDS_PREPAINT)return CDRF_NOTIFYITEMDRAW;
+        auto* e=reinterpret_cast<Entry*>(d->nmcd.lItemlParam);if(!e)return CDRF_DODEFAULT;
+        bool selected=(d->nmcd.uItemState&CDIS_SELECTED)!=0;
+        if(stage==CDDS_ITEMPREPAINT){
+            if(!selected&&e->status)d->clrText=statusColor(e->status);
+            if(tree==left&&!e->suffix.empty())return CDRF_NOTIFYPOSTPAINT;
+            return CDRF_DODEFAULT;
+        }
+        if(stage==CDDS_ITEMPOSTPAINT&&tree==left&&!e->suffix.empty()&&boldFont){
+            // TreeView reserves the full bold label width via TVIS_BOLD. Repaint
+            // just that label, keeping its prefix normal and the differing suffix bold.
+            RECT rc{};auto item=e->item;memcpy(&rc,&item,sizeof(item));
+            if(!SendMessageW(tree,TVM_GETITEMRECT,TRUE,reinterpret_cast<LPARAM>(&rc)))return CDRF_DODEFAULT;
+            HDC dc=d->nmcd.hdc;int saved=SaveDC(dc);IntersectClipRect(dc,rc.left,rc.top,rc.right,rc.bottom);
+            COLORREF bg=selected?(GetFocus()==tree?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_BTNFACE)):GetSysColor(COLOR_WINDOW);
+            COLORREF fg=selected&&GetFocus()==tree?GetSysColor(COLOR_HIGHLIGHTTEXT):GetSysColor(COLOR_WINDOWTEXT);
+            HBRUSH brush=CreateSolidBrush(bg);FillRect(dc,&rc,brush);DeleteObject(brush);
+            SetBkMode(dc,TRANSPARENT);SetTextColor(dc,fg);SelectObject(dc,uiFont());
+            SIZE extent{};GetTextExtentPoint32W(dc,e->prefix.c_str(),static_cast<int>(e->prefix.size()),&extent);
+            RECT a=rc;a.right=a.left+extent.cx;DrawTextW(dc,e->prefix.c_str(),-1,&a,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+            RECT b=rc;b.left=a.right;SelectObject(dc,boldFont);DrawTextW(dc,e->suffix.c_str(),-1,&b,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+            if(selected&&GetFocus()==tree)DrawFocusRect(dc,&rc);RestoreDC(dc,saved);return CDRF_DODEFAULT;
+        }
+        return CDRF_DODEFAULT;
+    }
+    void synchronize(HWND from,NMTREEVIEWW* n){
+        if(syncing)return;auto* e=reinterpret_cast<Entry*>(n->itemNew.lParam);if(!e||e->peers.empty())return;
+        HWND other=from==left?right:left;syncing=true;
+        auto peer=e->peers.front();SendMessageW(other,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(peer->item));SendMessageW(other,TVM_ENSUREVISIBLE,0,reinterpret_cast<LPARAM>(peer->item));syncing=false;
+    }
     static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM wp,LPARAM lp){
         auto* d=reinterpret_cast<PackInDetail*>(GetWindowLongPtrW(w,GWLP_USERDATA));
         if(m==WM_NCCREATE){d=static_cast<PackInDetail*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(d));d->wnd=w;}
         if(!d)return DefWindowProcW(w,m,wp,lp);
         if(m==WM_CREATE){
-            d->edit=control(w,L"EDIT",L"",ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|ES_AUTOHSCROLL|WS_VSCROLL|WS_HSCROLL|WS_TABSTOP,12,12,704,330,101,WS_EX_CLIENTEDGE);
+            LOGFONTW lf{};if(GetObjectW(uiFont(),sizeof(lf),&lf)){lf.lfWeight=FW_BOLD;d->boldFont=CreateFontIndirectW(&lf);}
+            control(w,L"STATIC",historyTime(d->op->ms,true),0,14,12,732,22);
+            control(w,L"STATIC",d->counts,0,14,36,732,22);
+            control(w,L"STATIC",L"原目录结构",0,14,65,360,22);
+            control(w,L"STATIC",L"RESULT目录结构",0,386,65,360,22);
+            DWORD flags=TVS_HASBUTTONS|TVS_HASLINES|TVS_LINESATROOT|TVS_SHOWSELALWAYS|WS_TABSTOP;
+            d->left=control(w,WC_TREEVIEWW,L"",flags,14,88,360,226,104,WS_EX_CLIENTEDGE);
+            d->right=control(w,WC_TREEVIEWW,L"",flags,386,88,360,226,105,WS_EX_CLIENTEDGE);
+            control(w,L"STATIC",L"Log",0,14,325,732,22);
+            d->edit=control(w,L"EDIT",L"",ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|ES_AUTOHSCROLL|WS_VSCROLL|WS_HSCROLL|WS_TABSTOP,14,348,732,122,101,WS_EX_CLIENTEDGE);
             SendMessageW(d->edit,EM_SETLIMITTEXT,0x7ffffffe,0);SetWindowTextW(d->edit,d->content.c_str());
-            control(w,L"BUTTON",L"复制记录",WS_TABSTOP,618,352,98,28,102);return 0;
+            control(w,L"BUTTON",L"复制记录",WS_TABSTOP,648,482,98,28,102);
+            if(!d->left||!d->right||!d->edit)return -1;d->fill();return 0;
+        }
+        if(m==WM_NOTIFY){
+            auto* n=reinterpret_cast<NMHDR*>(lp);if(n->hwndFrom==d->left||n->hwndFrom==d->right){
+                if(n->code==NM_CUSTOMDRAW)return d->draw(n->hwndFrom,reinterpret_cast<NMTVCUSTOMDRAW*>(lp));
+                if(n->code==TVN_SELCHANGEDW)d->synchronize(n->hwndFrom,reinterpret_cast<NMTREEVIEWW*>(lp));
+            }
         }
         if(m==WM_COMMAND&&LOWORD(wp)==102){SendMessageW(d->edit,EM_SETSEL,0,-1);SendMessageW(d->edit,WM_COPY,0,0);SendMessageW(d->edit,EM_SETSEL,0,0);return 0;}
         if(m==WM_CLOSE){DestroyWindow(w);return 0;}return DefWindowProcW(w,m,wp,lp);
     }
     void run(HWND owner){
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.PackIn.Detail";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
-        RECT rect{0,0,uiScale(728),uiScale(392)};AdjustWindowRectEx(&rect,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
-        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut PackIn 详细信息",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,owner,nullptr,c.hInstance,this);
+        RECT rect{0,0,uiScale(760),uiScale(524)};AdjustWindowRectEx(&rect,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
+        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn 详细信息",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,owner,nullptr,c.hInstance,this);
         if(!wnd)return;EnableWindow(owner,FALSE);SetForegroundWindow(wnd);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}EnableWindow(owner,TRUE);SetForegroundWindow(owner);
     }
 };
@@ -142,7 +253,9 @@ struct PackInWindow {
     }
     void showDetails(){
         auto* row=itemRow(reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_CARET,0)));if(!row)return;
-        PackInDetail d;d.content=historyTime(row->op->ms,true)+L"\r\n\r\n";
+        PackInDetail d;d.op=row->op;d.only=row->root;d.content=historyTime(row->op->ms,true)+L"\r\n\r\n";
+        U64 success=0,failed=0,duplicate=0,warning=0,restored=0;for(auto& rv:row->op->roots){auto& r=rv.second;if(row->root&&row->root!=&r)continue;success+=historyCount(r,L'S')+historyCount(r,L'U');failed+=historyCount(r,L'F');duplicate+=historyCount(r,L'D');warning+=r.warnings;restored+=historyCount(r,L'U');}
+        d.counts=L"SUCCESS="+std::to_wstring(success)+L"  FAILED="+std::to_wstring(failed)+L"  DUPLICATE="+std::to_wstring(duplicate)+L"  WARNING="+std::to_wstring(warning)+L"  RESTORED="+std::to_wstring(restored);
         for(auto& rv:row->op->roots){auto& r=rv.second;if(row->root&&row->root!=&r)continue;d.content+=L"原始目录："+r.source.wstring()+L"\r\n恢复目录："+(r.output.empty()?L"未分配":r.output.wstring())+L"\r\n";
             d.content+=L"SUCCESS="+std::to_wstring(historyCount(r,L'S')+historyCount(r,L'U'))+L"  FAILED="+std::to_wstring(historyCount(r,L'F'))+L"  WARNING="+std::to_wstring(r.warnings)+L"  RESTORED="+std::to_wstring(historyCount(r,L'U'))+L"\r\n\r\n";
             for(auto& fv:r.files){auto& f=fv.second;d.content+=std::wstring(historyStatus(f.state))+L"  "+f.source.wstring()+L"\r\n";if(!f.dest.empty())d.content+=L"    → "+f.dest.wstring()+L"\r\n";if(!f.error.empty())d.content+=L"    "+f.error+L"\r\n";}d.content+=L"\r\n";
@@ -150,10 +263,10 @@ struct PackInWindow {
     }
     void runSelected(){
         if(selected.empty()||busy)return;auto copy=selected;
-        if(links(wnd,L"PackOut PackIn",L"执行撤销",getText(summary)+L"\r\n恢复到各原父目录中的新 PackIn 文件夹。",{L"执行撤销"})!=0)return;
+        if(links(wnd,L"PackOut - PackIn",L"执行撤销",L"",{L"CHECK"})!=0)return;
         busy=true;ShowWindow(wnd,SW_HIDE);
         try{executePackIn(store,copy);reload();}
-        catch(...){MessageBoxW(wnd,L"历史日志或恢复操作失败。未确认的文件不会自动再次移动，请检查文件和日志。",L"PackOut PackIn",MB_OK|MB_ICONERROR);DestroyWindow(wnd);return;}
+        catch(...){MessageBoxW(wnd,L"历史日志或恢复操作失败。未确认的文件不会自动再次移动，请检查文件和日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);DestroyWindow(wnd);return;}
         busy=false;sync();ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);
     }
     LRESULT draw(NMTVCUSTOMDRAW* n){
@@ -175,7 +288,7 @@ struct PackInWindow {
         if(!d)return DefWindowProcW(w,m,wp,lp);
         if(m==WM_CREATE){
             control(w,L"STATIC",L"历史记录",0,14,12,684,22);
-            control(w,L"STATIC",L"操作时间 / 原始文件夹",0,20,39,414,22);
+            control(w,L"STATIC",L"操作时间 原目录",0,20,39,414,22);
             for(int i=0;i<3;i++)control(w,L"STATIC",i==0?L"SUCCESS":i==1?L"FAILED":L"WARNING",SS_CENTER,446+i*84,39,84,22);
             d->tree=control(w,WC_TREEVIEWW,L"",TVS_HASBUTTONS|TVS_HASLINES|TVS_LINESATROOT|TVS_SHOWSELALWAYS|TVS_NOHSCROLL|WS_TABSTOP,14,62,686,276,301,WS_EX_CLIENTEDGE);
             d->summary=control(w,L"STATIC",L"",0,14,349,686,22);
@@ -197,11 +310,11 @@ struct PackInWindow {
     int run(){
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.PackIn";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
         RECT r{0,0,uiScale(714),uiScale(420)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
-        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut PackIn",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
+        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
         if(!wnd)return 1;SetForegroundWindow(wnd);SetFocus(tree);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;
     }
 };
 static int packInWindow(){
     try{HistoryStore history;PackInWindow ui(history);return ui.run();}
-    catch(...){MessageBoxW(nullptr,L"无法读取历史日志，或另一个 PackOut 正在使用日志。",L"PackOut PackIn",MB_OK|MB_ICONERROR);return 1;}
+    catch(...){MessageBoxW(nullptr,L"无法读取历史日志，或另一个 PackOut 正在使用日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);return 1;}
 }

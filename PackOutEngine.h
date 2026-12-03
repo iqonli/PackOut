@@ -37,7 +37,7 @@ static bool safeParents(const fs::path& p) {
 static bool missing(DWORD e) { return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND; }
 static bool beneath(const fs::path& p,const fs::path& q) {
     auto a=normalizedKey(p),b=normalizedKey(q);
-    return a==b || (a.size()>b.size()&&a.compare(0,b.size(),b)==0&&a[b.size()]==L'\\');
+    return a==b || (!b.empty()&&a.size()>b.size()&&a.compare(0,b.size(),b)==0&&(b.back()==L'\\'||a[b.size()]==L'\\'));
 }
 static std::wstring bytes(U64 n) {
     static const wchar_t* units[]={L"B",L"KiB",L"MiB",L"GiB",L"TiB",L"PiB"};
@@ -198,9 +198,9 @@ static void saveTakeSettings(const Options& o){
 static bool takeOptions(Options& o,size_t count) {
     if(o.configured)return true;
     loadTakeSettings(o);
-    if(count>1){int a=links(nullptr,L"PackOut TakeOut",L"已选择 "+std::to_wstring(count)+L" 个文件夹",L"",{L"为每个文件夹分别处理",L"将所有文件夹合并Take"});if(a<0)return false;o.merge=a==1;}
+    if(count>1){int a=links(nullptr,L"PackOut - TakeOut",L"已选择 "+std::to_wstring(count)+L" 个文件夹",L"",{L"为每个文件夹分别处理",L"将所有文件夹合并Take"});if(a<0)return false;o.merge=a==1;}
     for(;;){
-        int a=links(nullptr,L"PackOut TakeOut",L"重命名每个文件到",L"",{L"原文件名，有同名文件时重命名",L"原文件名，有较深层同名文件时重命名到“相对路径/文件名”",L"相对路径/文件名"},L"若文件完全相同，仅保留第一个，其他跳过",&o.dedup);
+        int a=links(nullptr,L"PackOut - TakeOut",L"重命名每个文件到",L"",{L"原文件名，有同名文件时重命名",L"原文件名，有较深层同名文件时重命名到“相对路径/文件名”",L"相对路径/文件名"},L"若文件完全相同，仅保留第一个，其他跳过",&o.dedup);
         if(a<0)return false;o.naming=a;InputDialog d;int r=d.run(a==0,a==0?o.pattern:o.sep);if(r==1){saveTakeSettings(o);return true;}if(r<0)return false;
     }
 }
@@ -445,9 +445,9 @@ static bool historyBeforeMove(HANDLE source,const fs::path& target,Progress& g) 
     if(g.undoing){
         if(hash.size!=f.size||hash.lo!=f.lo||hash.hi!=f.hi){
             if(!g.forceApproved||g.forceSize!=hash.size||g.forceLo!=hash.lo||g.forceHi!=hash.hi){
-                int choice=links(g.wnd,L"PackOut PackIn",L"文件已修改，是否强制继续？",f.dest.wstring(),{L"强制继续",L"跳过该文件"},nullptr,nullptr,1);
+                int choice=links(g.wnd,L"PackOut - PackIn",L"文件已修改，是否强制继续？",f.dest.wstring(),{L"跳过该文件",L"强制继续"},nullptr,nullptr,0);
                 if(choice<0){g.cancel=true;return false;}
-                if(choice!=0){g.err(f.dest,L"文件已修改，已跳过。");return false;}
+                if(choice!=1){g.err(f.dest,L"文件已修改，已跳过。");return false;}
                 g.forceApproved=true;g.forceSize=hash.size;g.forceLo=hash.lo;g.forceHi=hash.hi;
             }
         }

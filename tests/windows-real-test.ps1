@@ -45,7 +45,7 @@ function Test([string]$Name, [scriptblock]$Body) {
     }
 }
 
-function Launch([string[]]$Arguments, [int]$TimeoutMs = 40000) {
+function Launch([string[]]$Arguments, [int]$TimeoutMs = 12000) {
     $quoted = @()
     foreach ($arg in $Arguments) {
         if ($arg -match '[\s"]') {
@@ -55,6 +55,13 @@ function Launch([string[]]$Arguments, [int]$TimeoutMs = 40000) {
     $p = Start-Process -FilePath $Exe -ArgumentList $quoted -PassThru -ErrorAction Stop
     if (-not $p.WaitForExit($TimeoutMs)) {
         Capture ("timeout-" + [guid]::NewGuid().ToString('N').Substring(0,6))
+        if ($Arguments.Count -gt 1) {
+            $subject = $Arguments[-1]
+            $parent = Split-Path $subject -Parent
+            Log "DIAG: sourceExists=$(Test-Path -LiteralPath $subject); parent=$parent"
+            @(Get-ChildItem -LiteralPath $parent -Recurse -Force -ErrorAction SilentlyContinue |
+               Select-Object FullName,Length) | ForEach-Object { Log "DIAG: $($_.FullName) len=$($_.Length)" }
+        }
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
         throw "Process timeout after $TimeoutMs ms: $($Arguments -join ' ')"
     }
@@ -116,6 +123,15 @@ try {
         Check (Test-Path (Join-Path $src 'Sub\b.txt')) 'source nested file remains'
         Check ((Content (Join-Path $root 'a.txt')) -eq 'alpha') 'copied top content'
         Check ((Content (Join-Path $root 'Sub\b.txt')) -eq 'beta') 'copied nested content'
+    }
+
+    Test 'AutoDel: one file moved' {
+        $root = Join-Path $Sandbox 'single-move-case'
+        $src = Join-Path $root 'PackSingle'
+        Put (Join-Path $src 'only.txt') 'solo'
+        Launch @('--autodel',$src)
+        Check (-not (Test-Path $src)) 'single-file source directory removed'
+        Check ((Content (Join-Path $root 'only.txt')) -eq 'solo') 'single moved content'
     }
 
     Test 'AutoDel: files and subdirectory moved; empty source removed' {

@@ -609,7 +609,7 @@ try{
             $confirm=Window $p 'PackOut - PackIn' '清除历史？'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
-            $remaining=[IO.File]::ReadAllText($log)
+            $remaining=[IO.File]::ReadAllText($log).Replace([string][char]92+[char]92,[string][char]92)
             Check (!$remaining.Contains($a) -and $remaining.Contains($b)) 'clear only checked root in shared operation'
             Check (([IO.File]::ReadAllText("$root\packin-clear\keep.txt")) -eq 'keep') 'clear never touches output file'
             Check (([IO.File]::ReadAllText("$root\packin-clear\other.txt")) -eq 'other') 'unchecked root output remains'
@@ -682,7 +682,7 @@ try{
             $congrats=Window $p '恭喜' 'Success目录PackIn后和原目录完全一致'
             UiPhysicalClick $congrats (UiFind $congrats '什么也不做' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
-            $remaining=[IO.File]::ReadAllText($log)
+            $remaining=[IO.File]::ReadAllText($log).Replace([string][char]92+[char]92,[string][char]92)
             Check ($remaining.Contains($b) -and !$remaining.Contains($a)) 'failed-only sibling history preserved'
             Check (([IO.File]::ReadAllText("$b\locked.txt")) -eq 'LOCKED') 'failed original still present'
             TreeKey (Id $h 301) 32

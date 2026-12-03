@@ -605,7 +605,6 @@ static int dirChoice(const Node& n,const fs::path& target,Options& o,Progress& g
     if(c<0){g.cancel=true;return -1;}if(mixed)c=c?2:1;if(all)o.dirRule=c;return c;
 }
 static void skipTree(const Node& n,Progress& g){if(!n.valid)return;if(n.dir()){for(auto& c:n.children)skipTree(c,g);}else {g.skip(n.path);if(g.histRoot){auto i=g.histRoot->files.find(normalizedKey(n.path));if(i!=g.histRoot->files.end()){i->second.state=L'K';g.history->save(*g.histOp,*g.histRoot,i->second);}}}}
-static bool protectedTarget(const fs::path& p,const std::vector<fs::path>& roots){for(auto& r:roots)if(beneath(p,r))return true;return false;}
 static bool allowedPackTarget(const Node& n,const fs::path& target,Mode mode,const Progress& g,const std::vector<fs::path>& roots){
     if(beneath(target,n.path))return false;
     for(auto& r:roots)if(beneath(target,r)){

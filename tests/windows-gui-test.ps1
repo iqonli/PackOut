@@ -624,9 +624,10 @@ try{
             Check ([GUI]::Close($h)) 'close cleared PackIn'
             EndProcess $p
 
-            # Cleanup failure must retain journal and resume without a second
-            # destructive consent prompt, even after restoration has succeeded.
-            $a=Join-Path $root 'packin-cleanup\Cleanup';Put "$a\item.txt" 'original'
+            # One cleanup succeeds, the second fails. After closing PackIn,
+            # the durable journal must resume only the second deletion.
+            $a=Join-Path $root 'packin-cleanup\Cleanup'
+            Put "$a\a.txt" 'alpha';Put "$a\b.txt" 'beta'
             $move=Launch @('--autodel',$a);EndProcess $move
             $p=Launch @('--undo')
             $h=Window $p 'PackOut - PackIn' '历史记录'
@@ -635,7 +636,7 @@ try{
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
             $congrats=Window $p '恭喜' 'Cleanup目录PackIn后和原目录完全一致'
-            $locked=Join-Path $root 'packin-cleanup\item.txt'
+            $locked=Join-Path $root 'packin-cleanup\b.txt'
             $lock=[IO.File]::Open($locked,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
             try {
                 UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件' 'Pane')
@@ -645,15 +646,22 @@ try{
                 Click $report (Id $report 8)
             }finally{$lock.Dispose()}
             $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (!(Test-Path -LiteralPath "$root\packin-cleanup\a.txt")) 'first output removed'
             Check (Test-Path -LiteralPath $locked) 'failed cleanup source retained'
-            Check (Test-Path -LiteralPath $log) 'failed cleanup keeps history'
+            Check (Test-Path -LiteralPath $log) 'partial cleanup retains journal'
+            Check ([GUI]::Close($h)) 'close pending-cleanup PackIn'
+            EndProcess $p
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
             TreeKey (Id $h 301) 32
             Click $h (Id $h 303)
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
-            Check (!(Test-Path -LiteralPath $locked)) 'cleanup retry removes verified source'
-            Check (([IO.File]::ReadAllText("$root\packin-cleanup\Cleanup (PackIn)\item.txt")) -eq 'original') 'cleanup preserves restored content'
+            Check (!(Test-Path -LiteralPath $locked)) 'cleanup retry removes remaining verified file'
+            Check (!(Test-Path -LiteralPath "$root\packin-cleanup\a.txt")) 'cleanup retry does not repeat completed deletion'
+            Check (([IO.File]::ReadAllText("$root\packin-cleanup\Cleanup (PackIn)\a.txt")) -eq 'alpha') 'restored first file intact'
+            Check (([IO.File]::ReadAllText("$root\packin-cleanup\Cleanup (PackIn)\b.txt")) -eq 'beta') 'restored second file intact'
             Check (!(Test-Path -LiteralPath $log)) 'cleanup retry removes finished history'
             Capture '26-packin-cleanup-retry' $h
             Check ([GUI]::Close($h)) 'close cleanup PackIn'

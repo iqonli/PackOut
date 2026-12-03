@@ -62,7 +62,7 @@ static std::wstring errorText(DWORD code) {
         result.pop_back();
     return result;
 }
-static bool exists(const fs::path& p) {
+static bool pathExists(const fs::path& p) {
     return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 static bool isFolder(const fs::path& p) {
@@ -261,9 +261,9 @@ static bool enumerate(Job& job) {
 static void evaluate(Job& job, Mode mode) {
     for (const auto& item : job.items) {
         fs::path destination = item.actual.empty() ? item.target : item.actual;
-        bool ok = item.queued && item.reported && item.status == S_OK && exists(destination);
-        if (mode == Mode::AutoDel) ok = ok && !exists(item.source);
-        else ok = ok && exists(item.source);
+        bool ok = item.queued && item.reported && item.status == S_OK && pathExists(destination);
+        if (mode == Mode::AutoDel) ok = ok && !pathExists(item.source);
+        else ok = ok && pathExists(item.source);
         if (ok) ++job.success;
         else ++job.failed;
     }
@@ -317,7 +317,7 @@ static bool perform(Job& job, Mode mode) {
     if (mode == Mode::AutoDel && !job.cancelled) {
         if (!RemoveDirectoryW(job.source.c_str()) && GetLastError() != ERROR_DIR_NOT_EMPTY)
             ++job.failed;
-        if (exists(job.source) && job.failed == 0) ++job.failed;
+        if (pathExists(job.source) && job.failed == 0) ++job.failed;
     }
     return !job.cancelled && job.failed == 0;
 }
@@ -327,14 +327,14 @@ static void summary(const Job& job, Mode mode) {
                            L"\nFAILED=" + std::to_wstring(job.failed) + L"\n\n";
     bool preserved = true;
     for (const auto& i : job.items)
-        if ((!i.reported || FAILED(i.status)) && !exists(i.source)) preserved = false;
+        if ((!i.reported || FAILED(i.status)) && !pathExists(i.source)) preserved = false;
     message += preserved ? L"失败的文件仍在原文件夹。" : L"请检查原文件夹及目标文件夹。";
     message += L"\n\n" + job.source.wstring();
     const TASKDIALOG_BUTTON buttons[] = {
         {101, L"打开文件夹"}, {102, L"关闭"}
     };
     if (dialog(name, message, buttons, 2, 102) == 101) {
-        fs::path folder = exists(job.source) ? job.source : job.parent;
+        fs::path folder = pathExists(job.source) ? job.source : job.parent;
         ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 }

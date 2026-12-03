@@ -113,12 +113,12 @@ function Capture([string]$Label) {
 try {
     Capture 'desktop-baseline'
 
-    Test 'Remain: nested files stay in source and are copied' {
-        $root = Join-Path $Sandbox 'remain-case'
+    Test 'Copy: nested files stay in source and are copied' {
+        $root = Join-Path $Sandbox 'copy-case'
         $src = Join-Path $root 'PackA'
         Put (Join-Path $src 'a.txt') 'alpha'
         Put (Join-Path $src 'Sub\b.txt') 'beta'
-        Launch @('--remain',$src)
+        Launch @('--copy',$src)
         Check (Test-Path (Join-Path $src 'a.txt')) 'source top file remains'
         Check (Test-Path (Join-Path $src 'Sub\b.txt')) 'source nested file remains'
         Check ((Content (Join-Path $root 'a.txt')) -eq 'alpha') 'copied top content'
@@ -153,30 +153,40 @@ try {
         Check (-not (Test-Path $src)) 'empty source removed'
     }
 
-    Test 'Remain: Unicode and spaced paths' {
+    Test 'Copy: Unicode and spaced paths' {
         $root = Join-Path $Sandbox 'unicode-case'
         $src = Join-Path $root '测试 文件夹'
         Put (Join-Path $src '数据 甲.txt') '内容 A'
         Put (Join-Path $src '图集\猫.txt') '内容 B'
-        Launch @('--remain',$src)
+        Launch @('--copy',$src)
         Check ((Content (Join-Path $root '数据 甲.txt')) -eq '内容 A') 'Unicode top filename'
         Check ((Content (Join-Path $root '图集\猫.txt')) -eq '内容 B') 'Unicode nested filename'
         Check (Test-Path $src) 'Unicode source retained'
     }
 
-    Test 'Shell context menu: install and uninstall under HKCU' {
+    Test 'Shell context menu: flat all-user entries in HKLM' {
+        $shell = 'Registry::HKEY_LOCAL_MACHINE\Software\Classes\Directory\shell'
+        $legacy = 'Registry::HKEY_CURRENT_USER\Software\Classes\Directory\shell\PackOut'
+        $auto = "$shell\PackOut.AutoDel"
+        $copy = "$shell\PackOut.Copy"
         try {
+            New-Item -Path $legacy -Force | Out-Null
+            New-Item -Path "$shell\PackOut" -Force | Out-Null
             Launch @('--install')
-            $menu = 'Registry::HKEY_CURRENT_USER\Software\Classes\Directory\shell\PackOut'
-            Check (Test-Path $menu) 'context-menu root created'
-            Check (Test-Path "$menu\shell\01AutoDel\command") 'AutoDel command registered'
-            Check (Test-Path "$menu\shell\02Remain\command") 'Remain command registered'
-            $cmd = (Get-Item "$menu\shell\01AutoDel\command").GetValue('')
-            Check ($cmd.Contains('--autodel')) 'AutoDel command contains correct switch'
+            Check (-not (Test-Path $legacy)) 'old HKCU menu removed'
+            Check (-not (Test-Path "$shell\PackOut")) 'old machine submenu removed'
+            Check ((Get-Item $auto).GetValue('') -ceq 'PackOut - AutoDel 自动删除原文件夹') 'AutoDel exact label'
+            Check ((Get-Item $copy).GetValue('') -ceq 'PackOut - Copy 仅复制') 'Copy exact label'
+            Check (-not (Test-Path "$auto\shell")) 'AutoDel is not a submenu'
+            Check (-not (Test-Path "$copy\shell")) 'Copy is not a submenu'
+            Check ((Get-Item "$auto\command").GetValue('') -ceq ('"' + $Exe + '" --autodel "%1"')) 'AutoDel command'
+            Check ((Get-Item "$copy\command").GetValue('') -ceq ('"' + $Exe + '" --copy "%1"')) 'Copy command'
+            Launch @('--install')
         } finally {
             Launch @('--uninstall')
         }
-        Check (-not (Test-Path $menu)) 'context menu removed'
+        Check (-not (Test-Path $auto)) 'AutoDel removed'
+        Check (-not (Test-Path $copy)) 'Copy removed'
     }
 
     # Screenshot probes: deliberately keep the dialog open and kill only this probe process.
@@ -195,7 +205,7 @@ try {
     $p = $null
     try {
         $missing = Join-Path $Sandbox 'does-not-exist'
-        $p = StartProbe @('--remain',$missing)
+        $p = StartProbe @('--copy',$missing)
         Start-Sleep -Milliseconds 1300
         Capture 'error-dialog'
     } finally {
@@ -233,7 +243,7 @@ try {
 
     $p = $null
     try {
-        $p = StartProbe @('--remain',$src)
+        $p = StartProbe @('--copy',$src)
         for ($i = 0; $i -lt 80; $i++) {
             Start-Sleep -Milliseconds 150
             if ($p.HasExited) { break }

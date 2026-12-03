@@ -1,4 +1,4 @@
-// PackOut 2.0.1 - single-file Windows Shell utility, C++17.
+// PackOut 2.0.2 - single-file Windows Shell utility, C++17.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define UNICODE
@@ -31,8 +31,10 @@
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
 
-static constexpr wchar_t MENU_KEY[] = L"Software\\Classes\\Directory\\shell\\PackOut";
-enum class Mode { AutoDel, Remain };
+static constexpr wchar_t SHELL_KEY[] = L"Software\\Classes\\Directory\\shell";
+static constexpr wchar_t AUTODEL_KEY[] = L"PackOut.AutoDel";
+static constexpr wchar_t COPY_KEY[] = L"PackOut.Copy";
+enum class Mode { AutoDel, Copy };
 
 struct Item {
     fs::path source;
@@ -142,43 +144,103 @@ static std::wstring exePath() {
     DWORD n = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
     return n && n < buffer.size() ? std::wstring(buffer.data(), n) : L"";
 }
-static bool writeReg(HKEY key, const wchar_t* field, const std::wstring& value) {
-    return RegSetValueExW(key, field, 0, REG_SZ,
+static DWORD writeReg(HKEY key, const wchar_t* field, const std::wstring& value) {
+    return static_cast<DWORD>(RegSetValueExW(key, field, 0, REG_SZ,
         reinterpret_cast<const BYTE*>(value.c_str()),
-        static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+        static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))));
 }
-static bool regKey(const std::wstring& name, HKEY& key) {
-    return RegCreateKeyExW(HKEY_CURRENT_USER, name.c_str(), 0, nullptr, 0,
-        KEY_SET_VALUE | KEY_CREATE_SUB_KEY, nullptr, &key, nullptr) == ERROR_SUCCESS;
+static DWORD deleteMenuKey(HKEY shell, const wchar_t* name) {
+    LONG rc = RegDeleteTreeW(shell, name);
+    return rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND
+        ? ERROR_SUCCESS : static_cast<DWORD>(rc);
 }
-static bool installMenu() {
-    std::wstring exe = exePath();
-    HKEY root = nullptr;
-    if (exe.empty() || !regKey(MENU_KEY, root)) return false;
-    bool ok = writeReg(root, L"MUIVerb", L"PackOut") &&
-              writeReg(root, L"Icon", exe) && writeReg(root, L"SubCommands", L"");
-    RegCloseKey(root);
-    const std::pair<const wchar_t*, const wchar_t*> entries[] = {
-        {L"01AutoDel", L"--autodel"}, {L"02Remain", L"--remain"}
-    };
-    for (const auto& entry : entries) {
-        bool moving = std::wstring(entry.second) == L"--autodel";
-        std::wstring base = std::wstring(MENU_KEY) + L"\\shell\\" + entry.first;
-        HKEY key = nullptr, cmd = nullptr;
-        if (!regKey(base, key)) { ok = false; continue; }
-        ok = writeReg(key, nullptr, moving
-              ? L"AutoDel    移动内容，删除空文件夹"
-              : L"Remain    复制内容，保留源文件夹") && ok;
-        RegCloseKey(key);
-        if (!regKey(base + L"\\command", cmd)) { ok = false; continue; }
-        ok = writeReg(cmd, nullptr, L"\"" + exe + L"\" " + entry.second + L" \"%V\"") && ok;
-        RegCloseKey(cmd);
+static DWORD createMenuEntry(HKEY shell, const wchar_t* name, const wchar_t* label,
+                             const wchar_t* argument, const std::wstring& exe) {
+    HKEY key = nullptr, command = nullptr;
+    LONG rc = RegCreateKeyExW(shell, name, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr);
+    if (rc != ERROR_SUCCESS) return static_cast<DWORD>(rc);
+    DWORD error = writeReg(key, nullptr, label);
+    if (error == ERROR_SUCCESS) error = writeReg(key, L"Icon", L"\"" + exe + L"\",0");
+    if (error == ERROR_SUCCESS) {
+        error = static_cast<DWORD>(RegCreateKeyExW(key, L"command", 0, nullptr, 0,
+                                                  KEY_SET_VALUE, nullptr, &command, nullptr));
+        if (error == ERROR_SUCCESS) {
+            error = writeReg(command, nullptr, L"\"" + exe + L"\" " + argument + L" \"%1\"");
+            RegCloseKey(command);
+        }
     }
-    return ok;
+    RegCloseKey(key);
+    return error;
 }
-static bool uninstallMenu() {
-    LONG code = RegDeleteTreeW(HKEY_CURRENT_USER, MENU_KEY);
-    return code == ERROR_SUCCESS || code == ERROR_FILE_NOT_FOUND;
+static DWORD removeLegacyUserMenu() {
+    HKEY shell = nullptr;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, SHELL_KEY, 0, KEY_READ | KEY_WRITE | DELETE, &shell);
+    if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
+    if (rc != ERROR_SUCCESS) return static_cast<DWORD>(rc);
+    DWORD error = deleteMenuKey(shell, L"PackOut");
+    RegCloseKey(shell);
+    return error;
+}
+static DWORD updateMachineMenu(bool install) {
+    HKEY shell = nullptr;
+    // Use the native registry view for Explorer, including from a 32-bit EXE.
+    LONG rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, SHELL_KEY, 0,
+                           KEY_READ | KEY_WRITE | DELETE | KEY_WOW64_64KEY, &shell);
+    if (!install && (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND)) return ERROR_SUCCESS;
+    if (rc != ERROR_SUCCESS) return static_cast<DWORD>(rc);
+    DWORD error = ERROR_SUCCESS;
+    if (install) {
+        const std::wstring exe = exePath();
+        error = exe.empty() ? ERROR_FILE_NOT_FOUND :
+            createMenuEntry(shell, AUTODEL_KEY, L"PackOut - AutoDel 自动删除原文件夹", L"--autodel", exe);
+        if (error == ERROR_SUCCESS)
+            error = createMenuEntry(shell, COPY_KEY, L"PackOut - Copy 仅复制", L"--copy", exe);
+    } else {
+        error = deleteMenuKey(shell, AUTODEL_KEY);
+        DWORD other = deleteMenuKey(shell, COPY_KEY);
+        if (error == ERROR_SUCCESS) error = other;
+    }
+    // Remove the original v1/v2 single menu or submenu after a successful change.
+    if (error == ERROR_SUCCESS) error = deleteMenuKey(shell, L"PackOut");
+    RegCloseKey(shell);
+    return error;
+}
+static bool isElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD size = 0;
+    BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
+    CloseHandle(token);
+    return ok && elevation.TokenIsElevated;
+}
+static DWORD requestMenuChange(bool install) {
+    DWORD error = ERROR_SUCCESS;
+    if (isElevated()) {
+        error = updateMachineMenu(install);
+    } else {
+        const std::wstring exe = exePath();
+        if (exe.empty()) return ERROR_FILE_NOT_FOUND;
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+        info.lpVerb = L"runas";
+        info.lpFile = exe.c_str();
+        // The elevated helper performs only the registry change and never file moves.
+        info.lpParameters = install ? L"--install-elevated" : L"--uninstall-elevated";
+        info.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&info)) return GetLastError();
+        if (!info.hProcess) return ERROR_INVALID_HANDLE;
+        if (WaitForSingleObject(info.hProcess, INFINITE) != WAIT_OBJECT_0)
+            error = GetLastError();
+        else if (!GetExitCodeProcess(info.hProcess, &error))
+            error = GetLastError();
+        CloseHandle(info.hProcess);
+    }
+    // Clean the initiating user's old HKCU menu even if UAC used another account.
+    if (error == ERROR_SUCCESS) error = removeLegacyUserMenu();
+    if (error == ERROR_SUCCESS) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return error;
 }
 
 class Sink final : public IFileOperationProgressSink {
@@ -425,38 +487,39 @@ static std::wstring input() {
 static void prompt() { output(L">", 14); }
 static void settings() {
     for (;;) {
-        output(L"\nPackOut v2.0.1\n\n设置\n\n", 10);
-        output(L"1=安装右键菜单\n2=卸载右键菜单\n0=返回\n\n");
+        output(L"\nPackOut v2.0.2\n\n设置\n\n", 10);
+        output(L"1=安装右键菜单（所有用户）\n2=卸载右键菜单（所有用户）\n0=返回\n\n");
         prompt();
         std::wstring c = input();
         if (c == L"0" || c.empty()) return;
         if (c == L"1" || c == L"2") {
-            bool ok = c == L"1" ? installMenu() : uninstallMenu();
+            DWORD error = requestMenuChange(c == L"1");
+            bool ok = error == ERROR_SUCCESS;
             output(ok ? L"\nSUCCESS\n" : L"\nFAILED\n", ok ? 10 : 12);
-            if (!ok) showError(L"无法修改右键菜单", errorText(GetLastError()));
+            if (!ok) showError(L"无法修改右键菜单", errorText(error));
         }
     }
 }
 static int interactive(bool forceNewConsole = false) {
     if (forceNewConsole) AllocConsole(); // dedicated window for automation/CLI
     if (!openConsole()) return 1;
-    SetConsoleTitleW(L"PackOut 2.0.1");
-    output(L"\nPackOut v2.0.1\nby IQ Online Studio, github.com/iqonli\n\n", 10);
+    SetConsoleTitleW(L"PackOut 2.0.2");
+    output(L"\nPackOut v2.0.2\nby IQ Online Studio, github.com/iqonli\n\n", 10);
     output(L"拆散指定文件夹，将内容移至上一级目录。\n\n");
     for (;;) {
         output(L"1=AutoDel   移动内容，删除空文件夹\n"
-               L"2=Remain    复制内容，保留源文件夹\n"
+               L"2=Copy    复制内容，保留源文件夹\n"
                L"3=设置\n0=退出\n\n");
         prompt();
         std::wstring c = input();
         if (c == L"0" || c.empty()) return 0;
         if (c == L"3") { settings(); continue; }
         if (c != L"1" && c != L"2") continue;
-        output(c == L"1" ? L"\nMODE=AutoDel\n" : L"\nMODE=Remain\n", 10);
+        output(c == L"1" ? L"\nMODE=AutoDel\n" : L"\nMODE=Copy\n", 10);
         output(L"输入文件夹路径，也可以拖入文件夹：\n\n");
         prompt();
         std::wstring path = input();
-        return path.empty() ? 0 : runFolder(path, c == L"1" ? Mode::AutoDel : Mode::Remain);
+        return path.empty() ? 0 : runFolder(path, c == L"1" ? Mode::AutoDel : Mode::Copy);
     }
 }
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
@@ -473,17 +536,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         code = interactive(true);
     else if (argc == 3 && std::wstring(argv[1]) == L"--autodel")
         code = runFolder(argv[2], Mode::AutoDel);
-    else if (argc == 3 && std::wstring(argv[1]) == L"--remain")
-        code = runFolder(argv[2], Mode::Remain);
+    else if (argc == 3 && std::wstring(argv[1]) == L"--copy")
+        code = runFolder(argv[2], Mode::Copy);
     else if (argc == 2 && (std::wstring(argv[1]) == L"--install" ||
                             std::wstring(argv[1]) == L"--uninstall")) {
-        bool ok = std::wstring(argv[1]) == L"--install" ? installMenu() : uninstallMenu();
-        if (!ok) showError(L"无法修改右键菜单", errorText(GetLastError()));
-        code = ok ? 0 : 1;
+        DWORD error = requestMenuChange(std::wstring(argv[1]) == L"--install");
+        if (error != ERROR_SUCCESS) showError(L"无法修改右键菜单", errorText(error));
+        code = error == ERROR_SUCCESS ? 0 : 1;
+    } else if (argc == 2 && (std::wstring(argv[1]) == L"--install-elevated" ||
+                            std::wstring(argv[1]) == L"--uninstall-elevated")) {
+        code = static_cast<int>(isElevated()
+            ? updateMachineMenu(std::wstring(argv[1]) == L"--install-elevated")
+            : ERROR_ELEVATION_REQUIRED);
     } else {
-        if (openConsole()) output(L"PackOut v2.0.1\n"
+        if (openConsole()) output(L"PackOut v2.0.2\n"
             L"  PackOut2.exe --autodel \"C:\\folder\"\n"
-            L"  PackOut2.exe --remain \"C:\\folder\"\n"
+            L"  PackOut2.exe --copy \"C:\\folder\"\n"
             L"  PackOut2.exe --install\n  PackOut2.exe --uninstall\n");
         code = 2;
     }

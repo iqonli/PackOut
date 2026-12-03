@@ -574,6 +574,9 @@ static bool protectedTarget(const fs::path& p,const std::vector<fs::path>& roots
 static void packNode(const Node& n,fs::path target,Mode mode,Options& o,Progress& g,const std::vector<fs::path>& roots);
 static void packNodeImpl(const Node& n,fs::path target,Mode mode,Options& o,Progress& g,const std::vector<fs::path>& roots) {
     if(!n.valid||g.cancel)return;g.update(&n.path,true);if(g.cancel)return;
+    if(g.history&&(beneath(g.history->path,n.path)||normalizedKey(target)==normalizedKey(g.history->path))){
+        g.err(n.path,L"不能移动或覆盖正在使用的历史日志。");g.finishFile(n.weight);return;
+    }
     if(!safeParents(target)||!safeParents(n.path)||protectedTarget(target,roots)){g.err(n.path,L"目标位于选中的源文件夹内。");g.finishFile(n.weight);return;}
     DWORD a=attr(target);
     if(a==INVALID_FILE_ATTRIBUTES&&!missing(GetLastError())){g.err(target,errorText(GetLastError()));g.finishFile(n.weight);return;}

@@ -319,6 +319,87 @@ try{
             Check (!(Test-Path -LiteralPath ($a+' (TakeOut)'))) 'cancel does not create output'
         }
     }
+    Case 'PackIn: two-level history, selective undo, failure and retry' {
+        $log=Join-Path $env:LOCALAPPDATA 'PackOut\history.log'
+        $backup=Join-Path $root 'previous-history.log'
+        $p=$null;$move=$null
+        if(Test-Path -LiteralPath $log){Move-Item -LiteralPath $log -Destination $backup}
+        try{
+            $a=Join-Path $root 'packin\Music';$b=Join-Path $root 'packin\Videos'
+            Put "$a\01.flac" 'new audio';Put "$a\Album\02.flac" 'nested audio'
+            Put "$root\packin\01.flac" 'old audio'
+            Put "$b\video.mp4" 'original video'
+            Put "$root\packin\Music (PackIn)\keep.txt" 'existing folder'
+            $move=Launch @('--batch-autodel','--conflict=rename','--folder-conflict=merge',$a,$b)
+            EndProcess $move
+            Check (Test-Path -LiteralPath $log) 'AutoDel creates history.log'
+            Check ((Get-Content -LiteralPath $log -Raw) -match '(?m)^B "([0-9]{13})-') 'Unix millisecond timestamp'
+            Check ([IO.File]::Exists("$root\packin\01 (1).flac")) 'history tracks renamed target'
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            $tree=Id $h 301
+            function TreeKey([IntPtr]$tree,[int]$key){
+                Check ([GUI]::PostMessage($tree,0x100,[IntPtr]$key,[IntPtr]::Zero)) "tree key $key"
+                [void][GUI]::PostMessage($tree,0x101,[IntPtr]$key,[IntPtr]::Zero)
+                Start-Sleep -Milliseconds 180
+            }
+            Check (![GUI]::IsWindowEnabled((Id $h 303))) 'nothing checked by default'
+            Capture '14-packin-collapsed' $h
+            TreeKey $tree 39
+            TreeKey $tree 40
+            TreeKey $tree 32
+            [void](FindChild $h '已选择 1 个文件夹，共 2 个待恢复文件')
+            Capture '15-packin-partial-selection' $h
+            Click $h (Id $h 302)
+            $detail=Window $p 'PackOut - PackIn 详细信息'
+            [void](FindChild $detail '01 (1).flac')
+            Capture '16-packin-detail' $detail
+            Check ([GUI]::Close($detail)) 'close details'
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Click $h (Id $h 303)
+            $confirm=Window $p 'PackOut - PackIn' '恢复到各原父目录'
+            Capture '17-packin-confirm' $confirm
+            UiPhysicalClick $confirm (UiFind $confirm '执行撤销' 'Pane')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check ([IO.File]::Exists("$root\packin\Music (PackIn) (1)\01.flac")) 'restore original name and unique directory'
+            Check (([IO.File]::ReadAllText("$root\packin\Music (PackIn) (1)\Album\02.flac")) -eq 'nested audio') 'restore original hierarchy'
+            Check (([IO.File]::ReadAllText("$root\packin\01.flac")) -eq 'old audio') 'existing destination untouched'
+            Check ([IO.File]::Exists("$root\packin\video.mp4")) 'unchecked root untouched'
+            Check (Test-Path -LiteralPath $log) 'partially restored batch retains log'
+            Capture '18-packin-partial-complete' $h
+            Put "$root\packin\video.mp4" 'changed video'
+            $tree=Id $h 301
+            TreeKey $tree 32
+            [void](FindChild $h '已选择 1 个文件夹，共 1 个待恢复文件')
+            Click $h (Id $h 303)
+            $confirm=Window $p 'PackOut - PackIn' '恢复到各原父目录'
+            UiPhysicalClick $confirm (UiFind $confirm '执行撤销' 'Pane')
+            $report=Window $p 'PackOut' '详细信息'
+            [void](FindChild $report 'FAILED=1')
+            Capture '19-packin-modified-file-report' $report
+            Click $report (Id $report 8)
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (([IO.File]::ReadAllText("$root\packin\video.mp4")) -eq 'changed video') 'changed file not moved'
+            Check (Test-Path -LiteralPath $log) 'failed undo retains log'
+            Put "$root\packin\video.mp4" 'original video'
+            TreeKey (Id $h 301) 32
+            Click $h (Id $h 303)
+            $confirm=Window $p 'PackOut - PackIn' '恢复到各原父目录'
+            UiPhysicalClick $confirm (UiFind $confirm '执行撤销' 'Pane')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (([IO.File]::ReadAllText("$root\packin\Videos (PackIn)\video.mp4")) -eq 'original video') 'retry uses previous restore directory'
+            Check (!(Test-Path -LiteralPath "$root\packin\Videos (PackIn) (1)")) 'retry does not create another directory'
+            Check (!(Test-Path -LiteralPath "$root\packin\video.mp4")) 'successful undo moves rather than copies'
+            Check (!(Test-Path -LiteralPath $log)) 'fully restored batch deletes last history.log'
+            Capture '20-packin-empty' $h
+            Check ([GUI]::Close($h)) 'close PackIn'
+            EndProcess $p
+        }finally{
+            foreach($proc in @($p,$move)){if($proc -and !$proc.HasExited){Stop-Process -Id $proc.Id -Force;[void]$proc.WaitForExit(3000)}}
+            if(Test-Path -LiteralPath $log){Copy-Item -LiteralPath $log -Destination "$Output\packin-test-history.log" -Force;Remove-Item -LiteralPath $log -Force}
+            if(Test-Path -LiteralPath $backup){Move-Item -LiteralPath $backup -Destination $log}
+        }
+    }
     Case 'Error report: inaccessible source' {
         $p=Launch @('--copy',"$root\does-not-exist")
         $h=Window $p 'PackOut' '详细信息'

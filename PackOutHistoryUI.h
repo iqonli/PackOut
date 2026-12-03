@@ -4,9 +4,12 @@ static U64 historyPending(const HistoryRoot& r){return historyCount(r,L'S');}
 static bool historyUncertain(const HistoryRoot& r){return historyCount(r,L'P')||historyCount(r,L'Q');}
 static bool historyNeedsFinalize(const HistoryRoot& r){return r.snapshot&&!r.finalized&&historyCount(r,L'U')&&!historyPending(r)&&!historyUncertain(r);}
 static bool historyActionable(const HistoryRoot& r){return historyPending(r)||historyNeedsFinalize(r);}
-static bool historyRootDone(const HistoryRoot& r){return historyCount(r,L'U')&&!historyPending(r)&&!historyUncertain(r)&&!historyNeedsFinalize(r);}
-static bool historyOperationDone(const HistoryOperation& o){
-    bool any=false;for(auto& v:o.roots){auto& r=v.second;any|=historyCount(r,L'U')!=0;if(historyPending(r)||historyUncertain(r)||historyNeedsFinalize(r))return false;}return any;
+// A failed or skipped original remains reviewable until explicitly cleared.
+// A fully restored root is removed independently of other roots in its batch.
+static bool historyRootDone(const HistoryRoot& r){
+    if(!r.finalized||!historyCount(r,L'U'))return false;
+    for(auto& f:r.files)if(f.second.state!=L'U')return false;
+    return true;
 }
 static const wchar_t* historyStatus(wchar_t s){
     switch(s){case L'S':return L"SUCCESS";case L'F':return L"FAILED";case L'D':return L"DUPLICATE";case L'K':return L"SKIPPED";case L'U':return L"RESTORED";case L'C':return L"CANCELLED";case L'P':case L'Q':return L"UNKNOWN";default:return L"NOT_PROCESSED";}
@@ -128,7 +131,11 @@ static int executePackIn(HistoryStore& store,const PackInSelection& selected){
         }
     }
     g.histOp=nullptr;g.histRoot=nullptr;g.histFile=nullptr;
-    for(auto it=store.operations.begin();it!=store.operations.end();){if(historyOperationDone(it->second))it=store.operations.erase(it);else ++it;}
+    for(auto it=store.operations.begin();it!=store.operations.end();){
+        auto& roots=it->second.roots;
+        for(auto ri=roots.begin();ri!=roots.end();)if(historyRootDone(ri->second))ri=roots.erase(ri);else ++ri;
+        if(roots.empty())it=store.operations.erase(it);else ++it;
+    }
     store.compact();
     return g.finish({});
 }
@@ -324,7 +331,7 @@ struct PackInWindow {
     }
     std::vector<HistoryRoot*> selectable(const Row& row){
         std::vector<HistoryRoot*> v;if(row.root){if(historyActionable(*row.root))v.push_back(row.root);}
-        else for(auto& x:row.op->roots)if(historyActionable(x.second))v.push_back(&x.second);return v;
+        else for(auto& x:row.op->roots)if(!historyRootDone(x.second))v.push_back(&x.second);return v;
     }
     std::pair<std::wstring,std::wstring> key(const Row& row,const HistoryRoot& r){return {row.op->id,normalizedKey(r.source)};}
     int state(const Row& row){

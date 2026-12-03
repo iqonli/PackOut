@@ -220,9 +220,9 @@ static bool takeOptions(Options& o,size_t count) {
 // Append-only UTF-8 per-user AutoDel journal. Complete operations are compacted out.
 struct HistoryFile {
     fs::path source,dest; wchar_t state=L'N'; U64 size=0,lo=0,hi=0; std::wstring error;
-    bool originalHashed=false;U64 originalSize=0,originalLo=0,originalHi=0;
+    bool originalHashed=false;U64 originalSize=0,originalLo=0,originalHi=0;bool cleaned=false;
 };
-struct HistoryRoot {fs::path source,output; U64 warnings=0;std::map<std::wstring,HistoryFile> files;std::set<fs::path> directories;bool snapshot=false,complete=false,finalized=false;};
+struct HistoryRoot {fs::path source,output; U64 warnings=0;std::map<std::wstring,HistoryFile> files;std::set<fs::path> directories;bool snapshot=false,complete=false,finalized=false,cleanup=false;};
 struct HistoryOperation {std::wstring id;U64 ms=0;std::map<std::wstring,HistoryRoot> roots;};
 static std::string historyUtf8(const std::wstring& s){
     if(s.empty())return {};int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0,nullptr,nullptr);
@@ -257,10 +257,10 @@ struct HistoryStore {
     }
     ~HistoryStore(){if(mutex){if(locked)ReleaseMutex(mutex);CloseHandle(mutex);}}
     static std::wstring opLine(const HistoryOperation& o){std::wostringstream s;s<<L"B "<<std::quoted(o.id)<<L" "<<o.ms<<L"\n";return s.str();}
-    static std::wstring rootLine(const HistoryOperation& o,const HistoryRoot& r){std::wostringstream s;s<<L"R "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<std::quoted(r.output.wstring())<<L" "<<r.warnings<<L" "<<r.snapshot<<L" "<<r.complete<<L" "<<r.finalized<<L"\n";return s.str();}
+    static std::wstring rootLine(const HistoryOperation& o,const HistoryRoot& r){std::wostringstream s;s<<L"R "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<std::quoted(r.output.wstring())<<L" "<<r.warnings<<L" "<<r.snapshot<<L" "<<r.complete<<L" "<<r.finalized<<L" "<<r.cleanup<<L"\n";return s.str();}
     static std::wstring directoryLine(const HistoryOperation& o,const HistoryRoot& r,const fs::path& p){std::wostringstream s;s<<L"D "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<std::quoted(p.wstring())<<L"\n";return s.str();}
     static std::wstring fileLine(const HistoryOperation& o,const HistoryRoot& r,const HistoryFile& f){
-        std::wostringstream s;s<<L"F "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<f.state<<L" "<<f.size<<L" "<<f.lo<<L" "<<f.hi<<L" "<<std::quoted(f.source.wstring())<<L" "<<std::quoted(f.dest.wstring())<<L" "<<std::quoted(historyClean(f.error))<<L" "<<f.originalHashed<<L" "<<f.originalSize<<L" "<<f.originalLo<<L" "<<f.originalHi<<L"\n";return s.str();
+        std::wostringstream s;s<<L"F "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<f.state<<L" "<<f.size<<L" "<<f.lo<<L" "<<f.hi<<L" "<<std::quoted(f.source.wstring())<<L" "<<std::quoted(f.dest.wstring())<<L" "<<std::quoted(historyClean(f.error))<<L" "<<f.originalHashed<<L" "<<f.originalSize<<L" "<<f.originalLo<<L" "<<f.originalHi<<L" "<<f.cleaned<<L"\n";return s.str();
     }
     static void write(const fs::path& p,const std::wstring& data,DWORD disposition,DWORD access){
         auto b=historyUtf8(data);HANDLE h=CreateFileW(longPath(p).c_str(),access,FILE_SHARE_READ,nullptr,disposition,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
@@ -283,7 +283,7 @@ struct HistoryStore {
                 auto it=operations.find(id);if(it==operations.end()||!(s>>std::quoted(root)))throw std::runtime_error("history format");
                 if(type==L'R'){if(!(s>>std::quoted(out)>>w))throw std::runtime_error("history format");auto& r=it->second.roots[normalizedKey(root)];r.source=root;r.output=out;r.warnings=w;
                     // Old 2.2.0 journal lines have no snapshot suffix.
-                    if(s>>r.snapshot){if(!(s>>r.complete>>r.finalized))throw std::runtime_error("history snapshot");}
+                    if(s>>r.snapshot){if(!(s>>r.complete>>r.finalized))throw std::runtime_error("history snapshot");if(!(s>>r.cleanup))s.clear();}
                 }
                 else if(type==L'D'){
                     auto ri=it->second.roots.find(normalizedKey(root));std::wstring dir;
@@ -293,7 +293,7 @@ struct HistoryStore {
                 else if(type==L'F'){
                     auto ri=it->second.roots.find(normalizedKey(root));
                     if(ri==it->second.roots.end()||!(s>>f.state>>f.size>>f.lo>>f.hi>>std::quoted(src)>>std::quoted(dst)>>std::quoted(err))||std::wstring(L"NPSFDKUCQ").find(f.state)==std::wstring::npos)throw std::runtime_error("history format");
-                    if(s>>f.originalHashed){if(!(s>>f.originalSize>>f.originalLo>>f.originalHi))throw std::runtime_error("history original hash");}
+                    if(s>>f.originalHashed){if(!(s>>f.originalSize>>f.originalLo>>f.originalHi))throw std::runtime_error("history original hash");if(!(s>>f.cleaned))s.clear();}
                     f.source=src;f.dest=dst;f.error=err;if(!beneath(f.source,ri->second.source))throw std::runtime_error("history source");
                     ri->second.files[normalizedKey(f.source)]=std::move(f);
                 }else throw std::runtime_error("history format");

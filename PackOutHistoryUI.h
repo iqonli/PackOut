@@ -2,13 +2,17 @@
 static U64 historyCount(const HistoryRoot& r,wchar_t state){U64 n=0;for(auto& v:r.files)if(v.second.state==state)++n;return n;}
 static U64 historyPending(const HistoryRoot& r){return historyCount(r,L'S');}
 static bool historyUncertain(const HistoryRoot& r){return historyCount(r,L'P')||historyCount(r,L'Q');}
-static bool historyNeedsFinalize(const HistoryRoot& r){return !r.finalized&&historyCount(r,L'U')&&!historyPending(r)&&!historyUncertain(r);}
+static bool historyNeedsFinalize(const HistoryRoot& r){
+    if(r.finalized||historyPending(r)||historyUncertain(r))return false;
+    return historyCount(r,L'U')>0||(r.snapshot&&r.complete&&r.files.empty()&&!r.directories.empty());
+}
 static bool historyActionable(const HistoryRoot& r){return historyPending(r)||historyNeedsFinalize(r);}
 // A failed or skipped original remains reviewable until explicitly cleared.
 // A fully restored root is removed independently of other roots in its batch.
 static bool historyRootDone(const HistoryRoot& r){
-    if(!r.finalized||!historyCount(r,L'U'))return false;
-    for(auto& f:r.files)if(f.second.state!=L'U')return false;
+    if(!r.finalized)return false;
+    if(r.files.empty())return r.snapshot&&r.complete&&!r.directories.empty();
+    for(const auto& f:r.files)if(f.second.state!=L'U')return false;
     return true;
 }
 static const wchar_t* historyStatus(wchar_t s){
@@ -65,23 +69,42 @@ static bool otherHistoryNeeds(const HistoryStore& store,const HistoryFile& f){
 }
 static void finalizePackIn(HistoryStore& store,HistoryOperation& o,HistoryRoot& r,Progress& g){
     if(!historyNeedsFinalize(r)||g.cancel)return;
-    bool equal=verifySnapshot(r,g);if(g.cancel)return;
-    if(equal){
-        int choice=links(g.wnd,L"恭喜",L"恭喜你！"+r.source.filename().wstring()+L"目录PackIn后和原目录完全一致。",L"",{L"什么也不做",L"删除PackOut的文件"});
-        if(choice==1){
-            // Delete only files actually moved by this AutoDel record, and
-            // recheck them against the restored bytes under locked handles.
-            // Never delete a duplicate target or a path still needed by another history record.
-            for(auto& fv:r.files){
-                auto& f=fv.second;if(g.cancel)break;
-                auto target=r.output/f.source.lexically_relative(r.source);
-                if(f.state!=L'U'||f.dest.empty()||!beneath(f.dest,r.source.parent_path())||!beneath(target,r.output)||
-                    otherHistoryNeeds(store,f)||!noExtraStreams(target)||!removeVerified(f.dest,target,nullptr,g,true))
-                    g.warn(f.dest,L"无法确认PackOut文件可安全删除，已保留。");
-            }
+    // Consent to delete is durable; a restart resumes pending deletes without a new prompt.
+    if(!r.cleanup){
+        bool equal=verifySnapshot(r,g);if(g.cancel)return;
+        if(equal){
+            int choice=links(g.wnd,L"恭喜",L"恭喜你！“"+r.output.filename().wstring()+L"”与原目录完全一致。",L"",{L"什么也不做",L"删除PackOut的文件"});
+            if(choice==1){r.cleanup=true;store.save(o,r);}
         }
+        if(!r.cleanup){r.finalized=true;store.save(o,r);return;}
     }
-    // Closing the congratulation dialog also keeps the PackOut copies.
+    // Never delete a PackOut copy if the restored tree has changed since consent.
+    if(!verifySnapshot(r,g)){
+        if(!g.cancel)g.err(r.output,L"恢复目录已变化，未删除PackOut文件。");
+        return;
+    }
+    for(auto& fv:r.files){
+        if(g.cancel)return;
+        auto& f=fv.second;if(f.cleaned)continue;
+        auto target=r.output/f.source.lexically_relative(r.source);
+        if(f.state!=L'U'||f.dest.empty()||!f.dest.is_absolute()||
+           !beneath(f.dest,r.source.parent_path())||!beneath(target,r.output)||
+           otherHistoryNeeds(store,f)||!noExtraStreams(target)){
+            g.err(f.dest,L"无法确认PackOut文件可安全删除，已保留。");continue;
+        }
+        DWORD a=attr(f.dest);
+        if(a==INVALID_FILE_ATTRIBUTES&&missing(GetLastError())){
+            // A previous process may have deleted the file before it could journal success.
+            f.cleaned=true;store.save(o,r,f);continue;
+        }
+        if(!removeVerified(f.dest,target,nullptr,g,true)){
+            if(!g.cancel)g.err(f.dest,L"无法确认PackOut文件可安全删除，已保留。");
+            continue;
+        }
+        f.cleaned=true;store.save(o,r,f);
+    }
+    if(g.cancel)return;
+    for(const auto& fv:r.files)if(!fv.second.cleaned)return;
     r.finalized=true;store.save(o,r);
 }
 using PackInSelection=std::set<std::pair<std::wstring,std::wstring>>;
@@ -384,7 +407,7 @@ struct PackInWindow {
     }
     void clearHistory(){
         if(busy||selected.empty())return;
-        if(links(wnd,L"PackOut - PackIn",L"清除历史？",L"",{L"CHECK"})!=0)return;
+        if(links(wnd,L"PackOut - PackIn",L"清除历史",L"",{L"CHECK"})!=0)return;
         auto backup=store.operations;
         for(const auto& k:selected){
             auto o=store.operations.find(k.first);if(o==store.operations.end())continue;

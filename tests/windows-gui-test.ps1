@@ -479,7 +479,7 @@ try{
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             Capture '17-packin-confirm' $confirm
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
-            $congrats=Window $p '恭喜' 'Music目录PackIn后和原目录完全一致'
+            $congrats=Window $p '恭喜' '“Music (PackIn) (1)”与原目录完全一致'
             Capture '17b-packin-equal' $congrats
             UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
@@ -512,7 +512,7 @@ try{
             Click $h (Id $h 303)
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
-            $congrats=Window $p '恭喜' 'Videos目录PackIn后和原目录完全一致'
+            $congrats=Window $p '恭喜' '“Videos (PackIn)”与原目录完全一致'
             UiPhysicalClick $congrats (UiFind $congrats '什么也不做' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
             Check (([IO.File]::ReadAllText("$root\packin\Videos (PackIn)\video.mp4")) -eq 'original video') 'retry uses previous restore directory'
@@ -558,7 +558,7 @@ try{
             Click $h (Id $h 303)
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
-            $congrats=Window $p '恭喜' 'A目录PackIn后和原目录完全一致'
+            $congrats=Window $p '恭喜' '“A (PackIn)”与原目录完全一致'
             UiPhysicalClick $congrats (UiFind $congrats '什么也不做' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
             Check (Test-Path -LiteralPath "$root\packin-nested\A (PackIn)\A\Empty") 'empty original directory restored'
@@ -578,7 +578,7 @@ try{
             Click $h (Id $h 303)
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
-            $congrats=Window $p '恭喜' 'Folder目录PackIn后和原目录完全一致'
+            $congrats=Window $p '恭喜' '“Folder (PackIn)”与原目录完全一致'
             Capture '24-packin-recursive-equal' $congrats
             UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
@@ -600,13 +600,13 @@ try{
             TreeKey $tree 32
             Check ([GUI]::IsWindowEnabled((Id $h 304))) 'selected child enables clear'
             Click $h (Id $h 304)
-            $confirm=Window $p 'PackOut - PackIn' '清除历史？'
+            $confirm=Window $p 'PackOut - PackIn' '清除历史'
             Capture '22-packin-clear-confirm' $confirm
             Check ([GUI]::Close($confirm)) 'close clear confirmation'
             $h=Window $p 'PackOut - PackIn' '历史记录'
             Check (Test-Path -LiteralPath $log) 'cancel clear retains history'
             Click $h (Id $h 304)
-            $confirm=Window $p 'PackOut - PackIn' '清除历史？'
+            $confirm=Window $p 'PackOut - PackIn' '清除历史'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
             $remaining=[IO.File]::ReadAllText($log).Replace([string][char]92+[char]92,[string][char]92)
@@ -615,7 +615,7 @@ try{
             Check (([IO.File]::ReadAllText("$root\packin-clear\other.txt")) -eq 'other') 'unchecked root output remains'
             TreeKey (Id $h 301) 32
             Click $h (Id $h 304)
-            $confirm=Window $p 'PackOut - PackIn' '清除历史？'
+            $confirm=Window $p 'PackOut - PackIn' '清除历史'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
             Check (!(Test-Path -LiteralPath $log)) 'last selected root deletes history file'
@@ -635,7 +635,7 @@ try{
             Click $h (Id $h 303)
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
-            $congrats=Window $p '恭喜' 'Cleanup目录PackIn后和原目录完全一致'
+            $congrats=Window $p '恭喜' '“Cleanup (PackIn)”与原目录完全一致'
             $locked=Join-Path $root 'packin-cleanup\b.txt'
             $lock=[IO.File]::Open($locked,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
             try {
@@ -667,6 +667,26 @@ try{
             Check ([GUI]::Close($h)) 'close cleanup PackIn'
             EndProcess $p
 
+            # An empty directory tree must also be recoverable from its snapshot.
+            $a=Join-Path $root 'packin-empty\\Empty'
+            [void](New-Item -ItemType Directory -Path "$a\\Sub\\Leaf" -Force)
+            $move=Launch @('--autodel',$a);EndProcess $move
+            Check (!(Test-Path -LiteralPath $a)) 'empty-only source removed by AutoDel'
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            TreeKey (Id $h 301) 32
+            Check ([GUI]::IsWindowEnabled((Id $h 303))) 'empty-only history can be selected'
+            Click $h (Id $h 303)
+            $confirm=Window $p 'PackOut - PackIn' 'CHECK'
+            UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
+            $congrats=Window $p '恭喜' '“Empty (PackIn)”与原目录完全一致'
+            UiPhysicalClick $congrats (UiFind $congrats '什么也不做' 'Pane')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (Test-Path -LiteralPath "$root\\packin-empty\\Empty (PackIn)\\Sub\\Leaf") 'empty-only directories restored'
+            Check (!(Test-Path -LiteralPath $log)) 'empty-only history completed'
+            Check ([GUI]::Close($h)) 'close empty-only PackIn'
+            EndProcess $p
+
             # A failed-only sibling in a multi-select batch must survive when
             # the successful sibling finishes its PackIn.
             $a=Join-Path $root 'packin-mixed\Success';$b=Join-Path $root 'packin-mixed\Failed'
@@ -687,7 +707,7 @@ try{
             Click $h (Id $h 303)
             $confirm=Window $p 'PackOut - PackIn' 'CHECK'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
-            $congrats=Window $p '恭喜' 'Success目录PackIn后和原目录完全一致'
+            $congrats=Window $p '恭喜' '“Success (PackIn)”与原目录完全一致'
             UiPhysicalClick $congrats (UiFind $congrats '什么也不做' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
             $remaining=[IO.File]::ReadAllText($log).Replace([string][char]92+[char]92,[string][char]92)
@@ -697,7 +717,7 @@ try{
             Check (![GUI]::IsWindowEnabled((Id $h 303))) 'failed-only root cannot run PackIn'
             Check ([GUI]::IsWindowEnabled((Id $h 304))) 'failed-only root can be cleared'
             Click $h (Id $h 304)
-            $confirm=Window $p 'PackOut - PackIn' '清除历史？'
+            $confirm=Window $p 'PackOut - PackIn' '清除历史'
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
             Check (!(Test-Path -LiteralPath $log)) 'clearing failed-only root ends history'

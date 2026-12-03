@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     runs-on: windows-latest
@@ -18,9 +19,30 @@ jobs:
       - name: Compile standalone wizard
         shell: cmd
         run: cl /nologo /std:c++17 /EHsc /utf-8 /O2 /MT tests\PackOutTestWizard.cpp /Fe:PackOutTestWizard.exe /link /SUBSYSTEM:WINDOWS
+      - name: Find latest successful PackOut build
+        id: latest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = gh api "repos/iqonli/PackOut/actions/workflows/build.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id'
+          if ($LASTEXITCODE -ne 0 -or "$run" -notmatch '^\d+$') { throw 'No successful PackOut build found' }
+          "run_id=$run" >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@v4
+        with:
+          name: PackOut2-x64
+          run-id: ${{ steps.latest.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: bundle
+      - name: Prepare test package
+        shell: pwsh
+        run: |
+          if (!(Test-Path -LiteralPath 'bundle\PackOut2-x64.exe')) { throw 'Missing PackOut executable' }
+          Copy-Item -LiteralPath PackOutTestWizard.exe -Destination bundle
+          Get-FileHash -Algorithm SHA256 bundle\*.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: PackOutTestWizard
-          path: PackOutTestWizard.exe
+          name: PackOutTestWizard-x64-package
+          path: bundle/*.exe
           retention-days: 7
           if-no-files-found: error

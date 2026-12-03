@@ -2,7 +2,7 @@
 static U64 historyCount(const HistoryRoot& r,wchar_t state){U64 n=0;for(auto& v:r.files)if(v.second.state==state)++n;return n;}
 static U64 historyPending(const HistoryRoot& r){return historyCount(r,L'S');}
 static bool historyUncertain(const HistoryRoot& r){return historyCount(r,L'P')||historyCount(r,L'Q');}
-static bool historyNeedsFinalize(const HistoryRoot& r){return r.snapshot&&!r.finalized&&historyCount(r,L'U')&&!historyPending(r)&&!historyUncertain(r);}
+static bool historyNeedsFinalize(const HistoryRoot& r){return !r.finalized&&historyCount(r,L'U')&&!historyPending(r)&&!historyUncertain(r);}
 static bool historyActionable(const HistoryRoot& r){return historyPending(r)||historyNeedsFinalize(r);}
 // A failed or skipped original remains reviewable until explicitly cleared.
 // A fully restored root is removed independently of other roots in its batch.
@@ -330,8 +330,10 @@ struct PackInWindow {
         return CallWindowProcW(d->originalTreeProc,w,m,wp,lp);
     }
     std::vector<HistoryRoot*> selectable(const Row& row){
-        std::vector<HistoryRoot*> v;if(row.root){if(historyActionable(*row.root))v.push_back(row.root);}
-        else for(auto& x:row.op->roots)if(!historyRootDone(x.second))v.push_back(&x.second);return v;
+        if(row.root)return {row.root};
+        std::vector<HistoryRoot*> v;
+        for(auto& x:row.op->roots)if(!historyRootDone(x.second))v.push_back(&x.second);
+        return v;
     }
     std::pair<std::wstring,std::wstring> key(const Row& row,const HistoryRoot& r){return {row.op->id,normalizedKey(r.source)};}
     int state(const Row& row){
@@ -339,9 +341,15 @@ struct PackInWindow {
         return !n?1:n==v.size()?2:3;
     }
     void sync(){
-        U64 count=0,files=0;for(auto& k:selected){auto oi=store.operations.find(k.first);if(oi==store.operations.end())continue;auto ri=oi->second.roots.find(k.second);if(ri!=oi->second.roots.end()&&historyActionable(ri->second)){++count;files+=historyPending(ri->second);}}
+        U64 count=0,files=0;bool canUndo=false;
+        for(auto& k:selected){
+            auto oi=store.operations.find(k.first);if(oi==store.operations.end())continue;
+            auto ri=oi->second.roots.find(k.second);if(ri==oi->second.roots.end())continue;
+            ++count;files+=historyPending(ri->second);canUndo|=historyActionable(ri->second);
+        }
         for(auto& row:rows){TVITEMW i{};i.mask=TVIF_STATE;i.hItem=row.item;i.stateMask=TVIS_STATEIMAGEMASK;i.state=INDEXTOSTATEIMAGEMASK(state(row));SendMessageW(tree,TVM_SETITEMW,0,reinterpret_cast<LPARAM>(&i));}
-        SetWindowTextW(summary,(L"已选择 "+std::to_wstring(count)+L" 个文件夹，共 "+std::to_wstring(files)+L" 个待恢复文件").c_str());EnableWindow(execute,count!=0&&!busy);InvalidateRect(tree,nullptr,TRUE);
+        SetWindowTextW(summary,(L"已选择 "+std::to_wstring(count)+L" 个文件夹，共 "+std::to_wstring(files)+L" 个待恢复文件").c_str());
+        EnableWindow(execute,canUndo&&!busy);EnableWindow(clear,count!=0&&!busy);InvalidateRect(tree,nullptr,TRUE);
     }
     void toggle(Row& row){
         if(busy)return;auto v=selectable(row);bool check=state(row)!=2;for(auto* r:v){auto k=key(row,*r);if(check)selected.insert(k);else selected.erase(k);}sync();
@@ -362,7 +370,7 @@ struct PackInWindow {
                 insert(*op,nullptr,TVI_ROOT,historyTime(op->ms)+L"  "+std::to_wstring(n)+L" 个文件夹");auto parent=rows.back().item;
                 for(auto& x:op->roots)if(!historyRootDone(x.second))insert(*op,&x.second,parent,shortName(x.second.source));}
         }
-        auto first=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_ROOT,0));if(first)SendMessageW(tree,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(first));EnableWindow(details,first!=nullptr);EnableWindow(clear,!store.operations.empty());sync();
+        auto first=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_ROOT,0));if(first)SendMessageW(tree,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(first));EnableWindow(details,first!=nullptr);sync();
     }
     void showDetails(){
         auto* row=itemRow(reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_CARET,0)));if(!row)return;
@@ -375,9 +383,14 @@ struct PackInWindow {
         }d.run(wnd);
     }
     void clearHistory(){
-        if(busy||store.operations.empty())return;
-        if(links(wnd,L"PackOut - PackIn",L"清除历史",L"清除所有历史记录后，将无法撤销这些操作。不会删除实际文件。",{L"清除历史"})!=0)return;
-        auto backup=std::move(store.operations);store.operations.clear();
+        if(busy||selected.empty())return;
+        if(links(wnd,L"PackOut - PackIn",L"清除历史？",L"",{L"CHECK"})!=0)return;
+        auto backup=store.operations;
+        for(const auto& k:selected){
+            auto o=store.operations.find(k.first);if(o==store.operations.end())continue;
+            o->second.roots.erase(k.second);
+            if(o->second.roots.empty())store.operations.erase(o);
+        }
         try{store.compact();}
         catch(...){store.operations=std::move(backup);centeredMessageBox(wnd,L"无法清除历史日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);return;}
         reload();

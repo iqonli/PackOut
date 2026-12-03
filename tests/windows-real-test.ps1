@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Output)
+param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Output,[string]$ComClient)
 $ErrorActionPreference='Stop'
 $Exe=(Resolve-Path $Exe).Path
 New-Item -ItemType Directory -Path $Output -Force | Out-Null
@@ -49,6 +49,36 @@ try {
     try{Run @('--batch-autodel',"--report=$Output\failure.txt",$a,$b) 1}finally{$lock.Dispose()}
     Check ([IO.File]::Exists("$a\locked.txt")) 'failed source preserved'
     Check ([IO.File]::Exists("$root\failure\good.txt")) 'next folder continues'
+    $a=Join-Path $root 'long\A'
+    $longRel=('a'*130)+'\'+('b'*130)+'\Music.flac'
+    Put "$a\$longRel" 'long path'
+    Run @('--takeout','--name=path',"--report=$Output\long.txt",$a)
+    $longFile=Get-ChildItem -LiteralPath "$root\long\A (TakeOut)" -Force -File
+    Check ($longFile.Name.EndsWith('Music.flac') -and $longFile.Name.Length -le 255) 'long output preserves file name suffix'
+    Check ((Get-Content "$Output\long.txt" -Raw) -match 'WARNING=1') 'truncation warning'
+    $a=Join-Path $root 'cancel\A'
+    for($i=0;$i -lt 1800;$i++){Put "$a\f$i.txt" "file$i"}
+    $p=Start-Process -FilePath $Exe -ArgumentList @('--batch-autodel',('"--report='+$Output+'\cancel.txt"'),('"'+$a+'"')) -PassThru
+    try{
+        $closed=$false
+        for($i=0;$i -lt 200 -and !$p.HasExited;$i++){
+            $p.Refresh()
+            if($p.MainWindowHandle -ne 0){$closed=$p.CloseMainWindow();if($closed){break}}
+            Start-Sleep -Milliseconds 10
+        }
+        Check $closed 'close progress window'
+        Check ($p.WaitForExit(30000)) 'cancel completes'
+        Check ($p.ExitCode -eq 2) 'cancel exit code'
+        for($i=0;$i -lt 1800;$i++){
+            $src="$a\f$i.txt";$dst="$root\cancel\f$i.txt"
+            if([IO.File]::Exists($src)){$actual=[IO.File]::ReadAllText($src)}
+            elseif([IO.File]::Exists($dst)){$actual=[IO.File]::ReadAllText($dst)}
+            else{throw "lost file $i"}
+            if($actual -ne "file$i"){throw "changed file $i"}
+        }
+        Check $true 'cancel preserved every file'
+        Check (@(Get-ChildItem "$root\cancel" -Recurse -Force -Filter '.PackOut-*.tmp').Count -eq 0) 'no partial temp file'
+    }finally{if(!$p.HasExited){Stop-Process -Id $p.Id -Force}}
     $shell='Registry::HKEY_LOCAL_MACHINE\Software\Classes\Directory\shell'
     try{
         Run @('--install')
@@ -58,6 +88,24 @@ try {
             $id=(Get-Item "$key\command").GetValue('DelegateExecute')
             Check ($id -match '^\{[0-9A-Fa-f-]+\}$') "$name DelegateExecute"
             Check (Test-Path "Registry::HKEY_LOCAL_MACHINE\Software\Classes\CLSID\$id\LocalServer32") "$name local server"
+        }
+        if($ComClient){
+            $comRoot=Join-Path $root 'com'
+            for($i=0;$i -lt 120;$i++){Put "$comRoot\D$i\out$i.txt" "value$i"}
+            $cp=Start-Process -FilePath (Resolve-Path $ComClient).Path -ArgumentList @(('"'+$comRoot+'"'),'120') -PassThru
+            if(!$cp.WaitForExit(60000)){Stop-Process -Id $cp.Id -Force;throw 'COM activation timeout'}
+            Check ($cp.ExitCode -eq 0) 'COM activation and selection'
+            $until=(Get-Date).AddSeconds(60)
+            do{
+                $complete=$true
+                for($i=0;$i -lt 120;$i++){if(![IO.File]::Exists("$comRoot\out$i.txt")){$complete=$false;break}}
+                if(!$complete){Start-Sleep -Milliseconds 200}
+            }while(!$complete -and (Get-Date) -lt $until)
+            Check $complete 'COM processed all 120 folders'
+            for($i=0;$i -lt 120;$i++){
+                if([IO.File]::ReadAllText("$comRoot\out$i.txt") -ne "value$i" -or ![IO.File]::Exists("$comRoot\D$i\out$i.txt")){throw "COM file mismatch $i"}
+            }
+            Check $true 'COM copied all contents and retained sources'
         }
     }finally{Run @('--uninstall')}
     'PASS' | Set-Content "$Output\report.txt"

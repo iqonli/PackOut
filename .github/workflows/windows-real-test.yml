@@ -6,7 +6,7 @@ on:
       - 'PackOut2.cpp'
       - 'PackOutEngine.h'
       - 'third_party/**'
-      - 'tests/windows-real-test.ps1'
+      - 'tests/**'
       - '.github/workflows/windows-real-test.yml'
   workflow_dispatch:
 
@@ -33,11 +33,15 @@ jobs:
           PackOut2.cpp /Fe:PackOut2-test.exe
           /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
 
+      - name: Compile COM selection client
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /utf-8 /MT tests/com-selection-test.cpp /Fe:com-selection-test.exe
+
       - name: Exercise actual file operations and COM registration
         shell: pwsh
         timeout-minutes: 12
         run: |
-          ./tests/windows-real-test.ps1 -Exe ./PackOut2-test.exe -Output ./test-output
+          ./tests/windows-real-test.ps1 -Exe ./PackOut2-test.exe -Output ./test-output -ComClient ./com-selection-test.exe
 
       - name: Upload report and logs
         if: always()

@@ -67,11 +67,11 @@ static bool isLink(const fs::path& p) {
     return flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 static std::wstring normalizedKey(const fs::path& p) {
-    std::wstring s = p.lexically_normal().wstring();
-    for (wchar_t& c : s) {
-        c = c == L'/' ? L'\\' : static_cast<wchar_t>(std::towlower(c));
-    }
-    return s;
+    std::wstring s=p.lexically_normal().wstring();for(auto& c:s)if(c==L'/')c=L'\\';
+    if(s.empty())return s;
+    int n=LCMapStringEx(LOCALE_NAME_INVARIANT,LCMAP_UPPERCASE,s.data(),static_cast<int>(s.size()),nullptr,0,nullptr,nullptr,0);
+    if(n>0){std::wstring result(static_cast<size_t>(n),L'\0');if(LCMapStringEx(LOCALE_NAME_INVARIANT,LCMAP_UPPERCASE,s.data(),static_cast<int>(s.size()),result.data(),n,nullptr,nullptr,0))return result;}
+    for(auto& c:s)c=static_cast<wchar_t>(towupper(c));return s;
 }
 static fs::path normalize(const std::wstring& raw) {
     if (raw.empty()) return {};

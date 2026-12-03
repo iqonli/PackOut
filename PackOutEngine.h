@@ -70,12 +70,12 @@ static void initControls() {
     INITCOMMONCONTROLSEX c{sizeof(c),ICC_PROGRESS_CLASS|ICC_STANDARD_CLASSES};if(f)f(&c);
 }
 static int links(HWND parent,const wchar_t* title,const std::wstring& main,const std::wstring& detail,
-                 const std::vector<std::wstring>& choices,const wchar_t* check=nullptr,bool* checked=nullptr) {
+                 const std::vector<std::wstring>& choices,const wchar_t* check=nullptr,bool* checked=nullptr,int defaultChoice=0) {
     std::vector<TASKDIALOG_BUTTON> b;for(size_t i=0;i<choices.size();++i)b.push_back({100+static_cast<int>(i),choices[i].c_str()});
     TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=parent;c.pszWindowTitle=title;c.pszMainInstruction=main.c_str();
     c.pszContent=detail.empty()?nullptr:detail.c_str();c.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
     if(check){c.pszVerificationText=check;if(checked&&*checked)c.dwFlags|=TDF_VERIFICATION_FLAG_CHECKED;}
-    c.pButtons=b.data();c.cButtons=static_cast<UINT>(b.size());c.nDefaultButton=100;c.cxWidth=370;
+    c.pButtons=b.data();c.cButtons=static_cast<UINT>(b.size());c.nDefaultButton=100+defaultChoice;c.cxWidth=370;
     using Fn=HRESULT(WINAPI*)(const TASKDIALOGCONFIG*,int*,int*,BOOL*);
     auto mod=controlsModule();auto f=mod?reinterpret_cast<Fn>(GetProcAddress(mod,"TaskDialogIndirect")):nullptr;
     if(!f&&mod){using V=HRESULT(CALLBACK*)(DLLVERSIONINFO*);auto v=reinterpret_cast<V>(GetProcAddress(mod,"DllGetVersion"));DLLVERSIONINFO i{};i.cbSize=sizeof(i);if(v&&SUCCEEDED(v(&i))&&(i.dwMajorVersion>6||(i.dwMajorVersion==6&&i.dwMinorVersion>=10)))f=reinterpret_cast<Fn>(GetProcAddress(mod,MAKEINTRESOURCEA(345)));}
@@ -322,7 +322,7 @@ static bool noExtraStreams(const fs::path& p) {
     DWORD e=GetLastError();FindClose(h);return ok&&e==ERROR_HANDLE_EOF;
 }
 static bool removeVerified(const fs::path& a,const fs::path& b,const BY_HANDLE_FILE_INFORMATION* original,Progress& g,bool dedup) {
-    if(dedup&&!noExtraStreams(a))return false;
+    if(!safeParents(a)||!safeParents(b)||(dedup&&!noExtraStreams(a)))return false;
     Handle x(openRead(a,GENERIC_READ|DELETE)),y(openRead(b));BY_HANDLE_FILE_INFORMATION i{},j{};
     if(!x.ok()||!y.ok()||!identity(x.h,i)||!identity(y.h,j)||sameId(i,j)||(original&&!unchanged(*original,i))||!exact(x.h,y.h,g))return false;
     FILE_DISPOSITION_INFO d{};d.DeleteFile=TRUE;return SetFileInformationByHandle(x.h,FileDispositionInfo,&d,sizeof(d))!=FALSE;
@@ -378,12 +378,15 @@ static size_t componentLimit(const fs::path& parent){
     if(GetVolumePathNameW(parent.c_str(),volume,MAX_PATH)){DWORD n=0;if(GetVolumeInformationW(volume,nullptr,0,nullptr,&n,nullptr,nullptr,0)&&n)max=n;}
     size_t pathSize=longPath(parent).size();return std::min<size_t>(max,pathSize<32760?32760-pathSize-1:0);
 }
-static std::wstring fitName(const std::wstring& name,const std::wstring& suffix,const fs::path& parent,bool& truncated) {
+static std::wstring fitName(const std::wstring& name,const std::wstring& suffix,const fs::path& parent,bool& truncated,bool preserveTail=false) {
     fs::path p(name);auto stem=p.stem().wstring(),ext=p.extension().wstring();size_t lim=componentLimit(parent);
     if(stem.size()+suffix.size()+ext.size()>lim){
         truncated=true;if(ext.size()+suffix.size()>=lim)return {};
         size_t keep=lim-ext.size()-suffix.size();if(keep<stem.size()&&keep&&stem[keep-1]>=0xD800&&stem[keep-1]<=0xDBFF)--keep;
-        stem.resize(keep);
+        if(preserveTail&&keep<stem.size()){
+            size_t start=stem.size()-keep;if(start<stem.size()&&stem[start]>=0xDC00&&stem[start]<=0xDFFF)++start;
+            stem=stem.substr(start);
+        }else stem.resize(keep);
     }
     auto result=stem+suffix+ext;if(!validPart(result))return {};return result;
 }
@@ -394,9 +397,9 @@ static std::wstring fitDirName(const std::wstring& name,const std::wstring& suff
     return validPart(result)?result:std::wstring{};
 }
 static fs::path uniqueName(const fs::path& parent,const std::wstring& desired,Progress& g,const fs::path& src,
-                           std::set<std::wstring>* reserved=nullptr,bool numbered=false,bool directory=false) {
+                           std::set<std::wstring>* reserved=nullptr,bool numbered=false,bool directory=false,bool preserveTail=false) {
     for(U64 i=numbered?1:0;i<1000000;++i){
-        bool trunc=false;auto suffix=i?L" ("+std::to_wstring(i)+L")":L"";auto name=directory?fitDirName(desired,suffix,parent,trunc):fitName(desired,suffix,parent,trunc);
+        bool trunc=false;auto suffix=i?L" ("+std::to_wstring(i)+L")":L"";auto name=directory?fitDirName(desired,suffix,parent,trunc):fitName(desired,suffix,parent,trunc,preserveTail);
         if(name.empty()){g.err(src,L"无法生成有效的文件名。");return {};}
         auto p=parent/name;auto k=normalizedKey(p);DWORD a=attr(p);
         if(a==INVALID_FILE_ATTRIBUTES&&!missing(GetLastError())){g.err(p,errorText(GetLastError()));return {};}
@@ -411,7 +414,7 @@ static int fileChoice(const Node& n,const fs::path& target,Options& o,Progress& 
         L"\r\n\r\n目标文件\r\n"+target.wstring()+L"\r\n大小："+bytes((static_cast<U64>(a.nFileSizeHigh)<<32)|a.nFileSizeLow)+L"\r\n修改日期："+stamp(a.ftLastWriteTime);
     bool all=false;std::vector<std::wstring> v={L"替换目标中的文件",L"保留这两个文件 (重命名)",L"若文件完全相同，跳过该文件，否则保留这两个文件 (重命名)",L"跳过该文件"};
     if(mixed)v={L"保留这两个文件 (重命名)",L"跳过该文件"};
-    int c=links(g.wnd,L"替换或跳过文件",L"目标文件夹已有文件"+target.filename().wstring(),detail,v,L"对所有当前项目执行此操作",&all);
+    int c=links(g.wnd,L"替换或跳过文件",L"目标文件夹已有文件"+target.filename().wstring(),detail,v,L"对所有当前项目执行此操作",&all,mixed?0:1);
     if(c<0){g.cancel=true;return -1;}if(mixed)return c?3:1;if(all)o.fileRule=c;return c;
 }
 static int dirChoice(const Node& n,const fs::path& target,Options& o,Progress& g,bool mixed) {
@@ -434,10 +437,15 @@ static void packNode(const Node& n,fs::path target,Mode mode,Options& o,Progress
             if(c<0)return;if(c==2){skipTree(n,g);g.finishFile(n.weight);return;}
             if(c==1){target=uniqueName(target.parent_path(),target.filename().wstring(),g,n.path,nullptr,true,true);if(target.empty()){g.finishFile(n.weight);return;}a=INVALID_FILE_ATTRIBUTES;}
         }
-        if(a==INVALID_FILE_ATTRIBUTES&&!CreateDirectoryW(longPath(target).c_str(),nullptr)){g.err(target,errorText(GetLastError()));g.finishFile(n.weight);return;}
+        bool created=a==INVALID_FILE_ATTRIBUTES;
+        if(created&&!CreateDirectoryW(longPath(target).c_str(),nullptr)){g.err(target,errorText(GetLastError()));g.finishFile(n.weight);return;}
         if(attr(target)&FILE_ATTRIBUTE_REPARSE_POINT){g.err(target,L"目标是重解析点。");g.finishFile(n.weight);return;}
         for(auto& c:n.children){if(g.cancel)break;packNode(c,target/c.path.filename(),mode,o,g,roots);}
-        if(mode==Mode::AutoDel&&!g.cancel&&!RemoveDirectoryW(longPath(n.path).c_str())&&GetLastError()!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(GetLastError()));
+        if(created&&!g.cancel){
+            DWORD flags=n.flags&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_READONLY|FILE_ATTRIBUTE_ARCHIVE|FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+            if(flags&&!SetFileAttributesW(longPath(target).c_str(),flags))g.warn(target,L"无法保留文件夹属性："+errorText(GetLastError()));
+        }
+        if(mode==Mode::AutoDel&&!g.cancel&&safeParents(n.path)&&!(attr(n.path)&FILE_ATTRIBUTE_REPARSE_POINT)&&!RemoveDirectoryW(longPath(n.path).c_str())&&GetLastError()!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(GetLastError()));
         return;
     }
     bool replace=false;
@@ -474,10 +482,11 @@ static fs::path makeOutput(const fs::path& parent,const std::wstring& name,Progr
         DWORD e=GetLastError();if(e!=ERROR_ALREADY_EXISTS&&e!=ERROR_FILE_EXISTS){g.err(p,errorText(e));return {};}
     }g.err(source,L"无法创建目标文件夹。");return {};
 }
-static void takeGroup(const std::vector<const Node*>& roots,bool merge,Options& o,Progress& g) {
+static void takeGroup(const std::vector<const Node*>& roots,bool merge,Options& o,Progress& g,const fs::path& receivedFirst={},size_t receivedCount=0) {
     if(roots.empty()||g.cancel)return;
-    auto first=roots.front()->path;std::wstring name=first.filename().wstring();
-    if(merge)name+=L" and "+std::to_wstring(roots.size()-1)+L" folders";name+=L" (TakeOut)";
+    auto first=receivedFirst.empty()?roots.front()->path:receivedFirst;std::wstring name=first.filename().wstring();
+    if(merge)name+=L" and "+std::to_wstring((receivedCount?receivedCount:roots.size())-1)+L" folders";name+=L" (TakeOut)";
+    if(!safeParents(first)){g.err(first,L"无法访问输出文件夹的上级目录。");for(auto* r:roots)g.finishFile(r->weight);return;}
     auto output=makeOutput(first.parent_path(),name,g,first);
     if(output.empty()){for(auto* r:roots)g.finishFile(r->weight);return;}
     auto files=flattenTree(roots,merge,o.naming,o.sep);
@@ -500,15 +509,22 @@ static void takeGroup(const std::vector<const Node*>& roots,bool merge,Options& 
         }else if(o.naming==0){
             auto& index=sequence[normalizedKey(fs::path(f.raw))];
             for(unsigned tries=0;tries<1000000;++tries){
-                auto generated=renderName(o.pattern,baseName(fs::path(f.raw)),++index)+extension(fs::path(f.raw));
+                auto stem=baseName(fs::path(f.raw));auto ext=extension(fs::path(f.raw));++index;
+                auto generated=renderName(o.pattern,stem,index)+ext;auto initial=generated;
+                size_t limit=componentLimit(output);
+                while(generated.size()>limit&&!stem.empty()){
+                    size_t drop=std::min(stem.size(),generated.size()-limit);stem.resize(stem.size()-drop);
+                    if(!stem.empty()&&stem.back()>=0xD800&&stem.back()<=0xDBFF)stem.pop_back();
+                    generated=renderName(o.pattern,stem,index)+ext;
+                }
                 bool trunc=false;auto fit=fitName(generated,L"",output,trunc);
                 if(fit.empty()){g.err(n.path,L"无法生成有效的文件名。");break;}
                 auto p=output/fit;auto k=normalizedKey(p);
                 if(trunc){dest=uniqueName(output,generated,g,n.path,&reserved);break;}
-                if(!reserved.count(k)&&!filePresent(p)){reserved.insert(k);dest=p;break;}
+                if(!reserved.count(k)&&!filePresent(p)){reserved.insert(k);dest=p;if(initial!=generated)g.warn(n.path,L"文件名过长，已截断为 "+fit);break;}
             }
             if(dest.empty()&&!g.cancel)g.err(n.path,L"未能分配模板文件名。");
-        }else dest=uniqueName(output,f.desired,g,n.path,&reserved);
+        }else dest=uniqueName(output,f.desired,g,n.path,&reserved,false,false,true);
         if(dest.empty()){g.finishFile(n.weight);continue;}
         if(transfer(n,dest,Mode::TakeOut,false,g)){++g.success;if(hashed){
             // Index the committed copy, not an unverified pre-copy snapshot.
@@ -522,15 +538,15 @@ static int runBatch(std::vector<fs::path> raw,Mode mode,Options o={}) {
     for(auto& p:raw){auto q=normalize(p.wstring());if(q.empty())continue;bool duplicate=false;for(auto& r:roots)if(normalizedKey(q)==normalizedKey(r)){duplicate=true;break;}if(!duplicate)roots.push_back(q);}
     if(roots.empty())return 2;
     if(mode==Mode::TakeOut&&!takeOptions(o,roots.size()))return 2;
-    Progress g(mode);if(!g.create())return 1;std::vector<Node> nodes;std::vector<fs::path> accepted;
+    Progress g(mode);if(!g.create())return 1;std::vector<Node> nodes;
     for(auto& p:roots){
         if(g.cancel)break;bool overlap=false;for(auto& r:roots)if(normalizedKey(p)!=normalizedKey(r)&&beneath(p,r)){overlap=true;break;}
         if(overlap){g.warn(p,L"已选择上级文件夹，跳过重复任务。");continue;}
         DWORD a=attr(p);if(!safeParents(p)||p==p.root_path()||a==INVALID_FILE_ATTRIBUTES||!(a&FILE_ATTRIBUTE_DIRECTORY)||(a&FILE_ATTRIBUTE_REPARSE_POINT)){g.err(p,L"无法读取文件夹。");continue;}
-        auto n=scan(p,g);if(!n.valid)continue;g.total+=n.weight;nodes.push_back(std::move(n));accepted.push_back(p);
+        auto n=scan(p,g);if(!n.valid)continue;g.total+=n.weight;nodes.push_back(std::move(n));
     }
     g.start();
-    if(mode==Mode::TakeOut){if(o.merge){std::vector<const Node*> all;for(auto& n:nodes)all.push_back(&n);takeGroup(all,true,o,g);}else for(auto& n:nodes)takeGroup({&n},false,o,g);}
+    if(mode==Mode::TakeOut){if(o.merge){std::vector<const Node*> all;for(auto& n:nodes)all.push_back(&n);takeGroup(all,true,o,g,roots.front(),roots.size());}else for(auto& n:nodes)takeGroup({&n},false,o,g);}
     else for(auto& n:nodes){
         if(g.cancel)break;g.addDest(n.path.parent_path());for(auto& c:n.children){if(g.cancel)break;packNode(c,n.path.parent_path()/c.path.filename(),mode,o,g,roots);}
         if(mode==Mode::AutoDel&&!g.cancel&&!RemoveDirectoryW(longPath(n.path).c_str())&&GetLastError()!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(GetLastError()));

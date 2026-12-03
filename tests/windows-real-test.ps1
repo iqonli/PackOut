@@ -60,7 +60,7 @@ function Launch([string[]]$Arguments, [int]$TimeoutMs = 40000) {
     }
     $result = $p.ExitCode
     Log "Process exit=${result}: $($Arguments -join ' ')"
-    if ($result -ne 0) { throw "Exit code $result: $($Arguments -join ' ')" }
+    if ($result -ne 0) { throw "Exit code ${result}: $($Arguments -join ' ')" }
 }
 function StartProbe([string[]]$Arguments) {
     $argsText = @()

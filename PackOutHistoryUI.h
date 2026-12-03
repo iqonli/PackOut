@@ -366,7 +366,7 @@ struct PackInDetail {
 };
 struct PackInWindow {
     struct Row{HistoryOperation* op=nullptr;HistoryRoot* root=nullptr;HTREEITEM item=nullptr;};
-    HistoryStore& store;HWND wnd{},tree{},summary{},details{},execute{},clear{};HIMAGELIST states=nullptr;WNDPROC originalTreeProc=nullptr;bool checkboxPressed=false;std::deque<Row> rows;PackInSelection selected;bool busy=false;
+    HistoryStore& store;HWND wnd{},tree{},summary{},details{},execute{},clear{};HIMAGELIST states=nullptr;WNDPROC originalTreeProc=nullptr;bool checkboxPressed=false;std::deque<Row> rows;PackInSelection selected;bool busy=false,modal=false,watchReady=false,hadHistory=false;U64 historyBytes=0,historyWrite=0;
     explicit PackInWindow(HistoryStore& s):store(s){}
     ~PackInWindow(){if(IsWindow(wnd))DestroyWindow(wnd);if(states){using Fn=BOOL(WINAPI*)(HIMAGELIST);auto f=reinterpret_cast<Fn>(GetProcAddress(controlsModule(),"ImageList_Destroy"));if(f)f(states);}}
     static std::wstring shortName(const fs::path& p){auto s=p.filename().wstring();if(s.size()>28)s=s.substr(0,27)+L"…";return s;}
@@ -449,7 +449,49 @@ struct PackInWindow {
         }
         auto first=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_ROOT,0));if(first)SendMessageW(tree,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(first));EnableWindow(details,first!=nullptr);sync();
     }
+    void historyStamp(bool& exists,U64& size,U64& stamp)const{
+        WIN32_FILE_ATTRIBUTE_DATA d{};
+        exists=GetFileAttributesExW(longPath(store.path).c_str(),GetFileExInfoStandard,&d)!=FALSE;
+        if(!exists){size=0;stamp=0;return;}
+        size=(static_cast<U64>(d.nFileSizeHigh)<<32)|d.nFileSizeLow;
+        stamp=(static_cast<U64>(d.ftLastWriteTime.dwHighDateTime)<<32)|d.ftLastWriteTime.dwLowDateTime;
+    }
+    void recordHistoryStamp(){historyStamp(hadHistory,historyBytes,historyWrite);}
+    void refreshHistory(){
+        if(busy||modal||!watchReady||!IsWindowEnabled(wnd)||!IsWindowVisible(wnd))return;
+        bool exists=false;U64 size=0,stamp=0;historyStamp(exists,size,stamp);
+        if(exists==hadHistory&&size==historyBytes&&stamp==historyWrite)return;
+        auto checked=selected;std::set<std::wstring> expanded;
+        std::wstring caretOp,caretRoot;
+        for(const auto& row:rows){
+            if(!row.root){
+                TVITEMW i{};i.mask=TVIF_STATE;i.hItem=row.item;i.stateMask=TVIS_EXPANDED;
+                if(SendMessageW(tree,TVM_GETITEMW,0,reinterpret_cast<LPARAM>(&i))&&(i.state&TVIS_EXPANDED))expanded.insert(row.op->id);
+            }
+            if(row.item==reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_CARET,0))){
+                caretOp=row.op->id;caretRoot=row.root?normalizedKey(row.root->source):L"";
+            }
+        }
+        try{
+            store.acquire(); // A separate AutoDel has finished or made a new durable event.
+            reload();
+            for(const auto& k:checked){
+                auto it=store.operations.find(k.first);
+                if(it!=store.operations.end()&&it->second.roots.count(k.second))selected.insert(k);
+            }
+            for(const auto& row:rows){
+                if(!row.root&&expanded.count(row.op->id))
+                    SendMessageW(tree,TVM_EXPAND,TVE_EXPAND,reinterpret_cast<LPARAM>(row.item));
+                if(row.op->id==caretOp&&((row.root?normalizedKey(row.root->source):L"")==caretRoot))
+                    SendMessageW(tree,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(row.item));
+            }
+            sync();store.release();recordHistoryStamp();
+        }catch(...){
+            store.release(); // A failed load retains the prior in-memory history.
+        }
+    }
     void showDetails(){
+        if(busy)return;modal=true;
         auto* row=itemRow(reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_CARET,0)));if(!row)return;
         PackInDetail d;d.op=row->op;d.only=row->root;d.content=historyTime(row->op->ms,true)+L"\r\n\r\n";
         U64 success=0,failed=0,duplicate=0,warning=0,restored=0;for(auto& rv:row->op->roots){auto& r=rv.second;if(row->root&&row->root!=&r)continue;success+=historyCount(r,L'S')+historyCount(r,L'U');failed+=historyCount(r,L'F');duplicate+=historyCount(r,L'D');warning+=r.warnings;restored+=historyCount(r,L'U');}
@@ -457,7 +499,7 @@ struct PackInWindow {
         for(auto& rv:row->op->roots){auto& r=rv.second;if(row->root&&row->root!=&r)continue;d.content+=L"原始目录："+r.source.wstring()+L"\r\n恢复目录："+(r.output.empty()?L"未分配":r.output.wstring())+L"\r\n";
             d.content+=L"SUCCESS="+std::to_wstring(historyCount(r,L'S')+historyCount(r,L'U'))+L"  FAILED="+std::to_wstring(historyCount(r,L'F'))+L"  WARNING="+std::to_wstring(r.warnings)+L"  RESTORED="+std::to_wstring(historyCount(r,L'U'))+L"\r\n\r\n";
             for(auto& fv:r.files){auto& f=fv.second;d.content+=std::wstring(historyStatus(f.state))+L"  "+f.source.wstring()+L"\r\n";if(!f.dest.empty())d.content+=L"    → "+f.dest.wstring()+L"\r\n";if(!f.error.empty())d.content+=L"    "+f.error+L"\r\n";}d.content+=L"\r\n";
-        }d.run(wnd);
+        }d.run(wnd);modal=false;
     }
     void clearHistory(){
         if(busy||selected.empty())return;
@@ -471,7 +513,7 @@ struct PackInWindow {
                 o->second.roots.erase(k.second);
                 if(o->second.roots.empty())store.operations.erase(o);
             }
-            store.compact();store.release();reload();
+            store.compact();store.release();reload();recordHistoryStamp();
         }catch(...){
             store.release();
             centeredMessageBox(wnd,L"无法清除历史日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);
@@ -484,7 +526,7 @@ struct PackInWindow {
         int approved=links(wnd,L"PackOut - PackIn",L"执行撤销",L"",{L"CHECK"});
         if(approved!=0){busy=false;return;}
         ShowWindow(wnd,SW_HIDE);
-        try{store.acquire();executePackIn(store,copy);store.release();reload();}
+        try{store.acquire();executePackIn(store,copy);store.release();reload();recordHistoryStamp();}
         catch(...){
             store.release();
             centeredMessageBox(wnd,L"历史日志或恢复操作失败。未确认的文件不会自动再次移动，请检查文件和日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);
@@ -520,6 +562,8 @@ struct PackInWindow {
             d->execute=control(w,L"BUTTON",L"执行撤销",WS_TABSTOP|BS_DEFPUSHBUTTON,600,380,100,28,303);
             if(!d->tree)return -1;explorerTreeTheme(d->tree);if(!d->makeStates())return -1;d->reload();return 0;
         }
+        if(m==WM_TIMER&&wp==1){d->refreshHistory();return 0;}
+        if(m==WM_DESTROY){KillTimer(w,1);return 0;}
         if(m==WM_NOTIFY&&reinterpret_cast<NMHDR*>(lp)->hwndFrom==d->tree){
             auto code=reinterpret_cast<NMHDR*>(lp)->code;
             if(code==NM_CUSTOMDRAW)return d->draw(reinterpret_cast<NMTVCUSTOMDRAW*>(lp));
@@ -533,7 +577,7 @@ struct PackInWindow {
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.PackIn";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
         RECT r{0,0,uiScale(714),uiScale(420)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
         wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn",WS_CAPTION|WS_SYSMENU,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
-        if(!wnd)return 1;store.release();centerPopup(wnd);ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);SetFocus(tree);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;
+        if(!wnd)return 1;recordHistoryStamp();store.release();watchReady=true;SetTimer(wnd,1,1200,nullptr);centerPopup(wnd);ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);SetFocus(tree);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;
     }
 };
 static int packInWindow(){

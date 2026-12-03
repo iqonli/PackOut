@@ -262,15 +262,15 @@ struct HistoryStore {
         DWORD wait=WaitForSingleObject(mutex,0);
         if(wait!=WAIT_OBJECT_0&&wait!=WAIT_ABANDONED)throw std::runtime_error("history busy");
         locked=true;
+        auto previous=std::move(operations);
         try{
             if(!safeParents(path))throw std::runtime_error("history path");
-            operations.clear();
             auto flags=attr(path);
             if(flags!=INVALID_FILE_ATTRIBUTES){
                 if(flags&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))throw std::runtime_error("history path");
                 load();
             }else if(!missing(GetLastError()))throw std::runtime_error("history path");
-        }catch(...){release();throw;}
+        }catch(...){operations=std::move(previous);release();throw;}
     }
     ~HistoryStore(){if(mutex){release();CloseHandle(mutex);}}
     static std::wstring opLine(const HistoryOperation& o){std::wostringstream s;s<<L"B "<<std::quoted(o.id)<<L" "<<o.ms<<L"\n";return s.str();}

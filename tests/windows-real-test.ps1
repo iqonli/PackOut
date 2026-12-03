@@ -184,7 +184,7 @@ try {
     Log 'PROBE: CLI initial screen'
     $p = $null
     try {
-        $p = Start-Process -FilePath $Exe -PassThru
+        $p = StartProbe @('--console')
         Start-Sleep -Milliseconds 1200
         Capture 'cli'
     } finally {
@@ -206,18 +206,18 @@ try {
     $root = Join-Path $Sandbox 'progress-case'
     $src = Join-Path $root 'LargeFolder'
     New-Item -ItemType Directory -Path $src -Force | Out-Null
-    $large = Join-Path $src 'large-768mb.bin'
+    $large = Join-Path $src 'large-1536mb.bin'
     $stream = [IO.File]::Open($large,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-    try { $stream.SetLength(768MB) } finally { $stream.Dispose() }
+    try { $stream.SetLength(1536MB) } finally { $stream.Dispose() }
     for ($i = 0; $i -lt 64; $i++) { Put (Join-Path $src ("tiny-{0:D3}.txt" -f $i)) ('x' * 512) }
 
     $p = $null
     try {
         $p = StartProbe @('--remain',$src)
-        for ($i = 0; $i -lt 12; $i++) {
+        for ($i = 0; $i -lt 24; $i++) {
             Start-Sleep -Milliseconds 150
             if ($p.HasExited) { break }
-            if ($i -eq 1 -or $i -eq 5) {
+            if ($i -eq 1 -or $i -eq 5 -or $i -eq 10) {
                 Capture ("native-progress-" + $i)
             }
         }

@@ -366,7 +366,7 @@ struct PackInDetail {
 };
 struct PackInWindow {
     struct Row{HistoryOperation* op=nullptr;HistoryRoot* root=nullptr;HTREEITEM item=nullptr;};
-    HistoryStore& store;HWND wnd{},tree{},summary{},details{},execute{},clear{};HIMAGELIST states=nullptr;WNDPROC originalTreeProc=nullptr;bool checkboxPressed=false;std::deque<Row> rows;PackInSelection selected;bool busy=false,idleReady=false;
+    HistoryStore& store;HWND wnd{},tree{},summary{},details{},execute{},clear{};HIMAGELIST states=nullptr;WNDPROC originalTreeProc=nullptr;bool checkboxPressed=false;std::deque<Row> rows;PackInSelection selected;bool busy=false;
     explicit PackInWindow(HistoryStore& s):store(s){}
     ~PackInWindow(){if(IsWindow(wnd))DestroyWindow(wnd);if(states){using Fn=BOOL(WINAPI*)(HIMAGELIST);auto f=reinterpret_cast<Fn>(GetProcAddress(controlsModule(),"ImageList_Destroy"));if(f)f(states);}}
     static std::wstring shortName(const fs::path& p){auto s=p.filename().wstring();if(s.size()>28)s=s.substr(0,27)+L"…";return s;}
@@ -438,8 +438,7 @@ struct PackInWindow {
         rows.push_back({&op,r,nullptr});auto& row=rows.back();TVINSERTSTRUCTW v{};v.hParent=parent;v.hInsertAfter=TVI_LAST;v.item.mask=TVIF_TEXT|TVIF_PARAM|TVIF_STATE;v.item.pszText=const_cast<wchar_t*>(label.c_str());v.item.lParam=reinterpret_cast<LPARAM>(&row);v.item.stateMask=TVIS_STATEIMAGEMASK;v.item.state=INDEXTOSTATEIMAGEMASK(1);
         row.item=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_INSERTITEMW,0,reinterpret_cast<LPARAM>(&v)));
     }
-    void reload(bool preserve=false){
-        auto saved=preserve?selected:PackInSelection{};
+    void reload(){
         SendMessageW(tree,TVM_DELETEITEM,0,reinterpret_cast<LPARAM>(TVI_ROOT));rows.clear();selected.clear();
         std::vector<HistoryOperation*> ops;for(auto& x:store.operations)ops.push_back(&x.second);std::sort(ops.begin(),ops.end(),[](auto a,auto b){return std::tie(a->ms,a->id)>std::tie(b->ms,b->id);});
         for(auto* op:ops){
@@ -448,17 +447,7 @@ struct PackInWindow {
                 insert(*op,nullptr,TVI_ROOT,historyTime(op->ms)+L"  "+std::to_wstring(n)+L" 个文件夹");auto parent=rows.back().item;
                 for(auto& x:op->roots)if(!historyRootDone(x.second))insert(*op,&x.second,parent,shortName(x.second.source));}
         }
-        auto first=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_ROOT,0));if(first)SendMessageW(tree,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(first));EnableWindow(details,first!=nullptr);
-        for(const auto& k:saved){
-            auto oi=store.operations.find(k.first);
-            if(oi!=store.operations.end()&&oi->second.roots.count(k.second))selected.insert(k);
-        }
-        sync();
-    }
-    void refreshIdle(){
-        if(busy||!idleReady)return;
-        try{store.acquire();store.release();reload(true);}
-        catch(...){store.release();}
+        auto first=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_ROOT,0));if(first)SendMessageW(tree,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(first));EnableWindow(details,first!=nullptr);sync();
     }
     void showDetails(){
         auto* row=itemRow(reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_CARET,0)));if(!row)return;
@@ -531,7 +520,6 @@ struct PackInWindow {
             d->execute=control(w,L"BUTTON",L"执行撤销",WS_TABSTOP|BS_DEFPUSHBUTTON,600,380,100,28,303);
             if(!d->tree)return -1;explorerTreeTheme(d->tree);if(!d->makeStates())return -1;d->reload();return 0;
         }
-        if(m==WM_ACTIVATEAPP&&wp&&!d->busy&&d->idleReady)d->refreshIdle();
         if(m==WM_NOTIFY&&reinterpret_cast<NMHDR*>(lp)->hwndFrom==d->tree){
             auto code=reinterpret_cast<NMHDR*>(lp)->code;
             if(code==NM_CUSTOMDRAW)return d->draw(reinterpret_cast<NMTVCUSTOMDRAW*>(lp));
@@ -545,7 +533,7 @@ struct PackInWindow {
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.PackIn";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
         RECT r{0,0,uiScale(714),uiScale(420)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
         wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn",WS_CAPTION|WS_SYSMENU,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
-        if(!wnd)return 1;store.release();idleReady=true;centerPopup(wnd);ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);SetFocus(tree);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;
+        if(!wnd)return 1;store.release();centerPopup(wnd);ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);SetFocus(tree);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;
     }
 };
 static int packInWindow(){

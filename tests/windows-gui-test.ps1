@@ -54,6 +54,38 @@ public static class GUI {
     [DllImport("user32.dll",EntryPoint="SendMessageW")] static extern IntPtr Send(IntPtr h,uint m,IntPtr wp,IntPtr lp);
     [StructLayout(LayoutKind.Sequential)]
     struct TVITEM {public uint mask;public IntPtr item;public uint state,stateMask;public IntPtr text;public int textMax,image,selectedImage,children;public IntPtr param;}
+    public static int TreeState(IntPtr tree,bool child=false){
+        IntPtr item=Send(tree,0x110A,IntPtr.Zero,IntPtr.Zero);
+        if(child)item=Send(tree,0x110A,(IntPtr)4,item);
+        if(item==IntPtr.Zero)throw new InvalidOperationException("Missing tree item");
+        return (int)((Send(tree,0x1127,item,(IntPtr)0xF000).ToInt64()>>12)&15);
+    }
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr w,ref POINT pt);
+    [StructLayout(LayoutKind.Sequential)] struct POINT {public int x,y;}
+    public static int[] TreeCheckboxBounds(IntPtr tree){
+        uint pid;GetWindowThreadProcessId(tree,out pid);
+        IntPtr process=OpenProcess(0x0038,false,pid),remote=IntPtr.Zero;
+        if(process==IntPtr.Zero)throw new InvalidOperationException("OpenProcess failed");
+        try{
+            remote=VirtualAllocEx(process,IntPtr.Zero,(UIntPtr)64,0x3000,4);
+            if(remote==IntPtr.Zero)throw new InvalidOperationException("VirtualAllocEx failed");
+            IntPtr item=Send(tree,0x110A,IntPtr.Zero,IntPtr.Zero);
+            byte[] b=new byte[64];Array.Copy(BitConverter.GetBytes(item.ToInt64()),b,8);UIntPtr n;
+            if(!WriteProcessMemory(process,remote,b,(UIntPtr)b.Length,out n)||Send(tree,0x1104,(IntPtr)1,remote)==IntPtr.Zero||!ReadProcessMemory(process,remote,b,(UIntPtr)b.Length,out n))throw new InvalidOperationException("TVM_GETITEMRECT failed");
+            int left=BitConverter.ToInt32(b,0),top=BitConverter.ToInt32(b,4),bottom=BitConverter.ToInt32(b,12),y=(top+bottom)/2;
+            int first=-1,last=-1;
+            for(int x=Math.Max(0,left-64);x<left;x++){
+                Array.Clear(b,0,b.Length);Array.Copy(BitConverter.GetBytes(x),0,b,0,4);Array.Copy(BitConverter.GetBytes(y),0,b,4,4);
+                if(!WriteProcessMemory(process,remote,b,(UIntPtr)b.Length,out n))throw new InvalidOperationException("write hit test failed");
+                Send(tree,0x1111,IntPtr.Zero,remote);
+                if(!ReadProcessMemory(process,remote,b,(UIntPtr)b.Length,out n))throw new InvalidOperationException("read hit test failed");
+                if((BitConverter.ToInt32(b,8)&0x40)!=0){if(first<0)first=x;last=x;}
+            }
+            if(first<0||last<first)throw new InvalidOperationException("No checkbox hit area");
+            var origin=new POINT{x=first,y=top};ClientToScreen(tree,ref origin);
+            return new int[]{origin.x,origin.y,last-first+1,bottom-top};
+        }finally{if(remote!=IntPtr.Zero)VirtualFreeEx(process,remote,UIntPtr.Zero,0x8000);CloseHandle(process);}
+    }
     public static string[] TreeNames(IntPtr tree){
         uint pid;GetWindowThreadProcessId(tree,out pid);
         IntPtr process=OpenProcess(0x0038,false,pid);
@@ -383,12 +415,40 @@ try{
                 Start-Sleep -Milliseconds 180
             }
             Check (![GUI]::IsWindowEnabled((Id $h 303))) 'nothing checked by default'
+            function CheckboxPixels([IntPtr]$tree,[string]$name){
+                $r=[GUI]::TreeCheckboxBounds($tree)
+                $bmp=[Drawing.Bitmap]::new($r[2],$r[3]);$g=[Drawing.Graphics]::FromImage($bmp)
+                try{
+                    $g.CopyFromScreen($r[0],$r[1],0,0,$bmp.Size)
+                    $light=0;$dark=0;$all=0
+                    for($y=0;$y -lt $bmp.Height;$y++){for($x=0;$x -lt $bmp.Width;$x++){$c=$bmp.GetPixel($x,$y);$all++;if($c.R -gt 180 -and $c.G -gt 180 -and $c.B -gt 180){$light++};if($c.R -lt 50 -and $c.G -lt 50 -and $c.B -lt 50){$dark++}}}
+                    $bmp.Save("$Output\checkbox-$name.png",[Drawing.Imaging.ImageFormat]::Png)
+                    Log "CHECKBOX $name : $($r[2])x$($r[3]) light=$light dark=$dark total=$all"
+                    Check ($light -gt 0 -and $dark -lt ($all*0.65)) "checkbox $name is not a solid black block"
+                }finally{$g.Dispose();$bmp.Dispose()}
+            }
+            Check ([GUI]::TreeState($tree) -eq 1) 'native unchecked index'
             Capture '14-packin-collapsed' $h
+            CheckboxPixels $tree 'unchecked'
+            $rect=[GUI]::TreeCheckboxBounds($tree)
+            Check ([GUI]::MouseClick(($rect[0]+[int]($rect[2]/2)),($rect[1]+[int]($rect[3]/2)))) 'click native parent checkbox'
+            Start-Sleep -Milliseconds 200
+            Check ([GUI]::TreeState($tree) -eq 2) 'native checked index'
+            [void](FindChild $h '已选择 2 个文件夹，共 3 个待恢复文件')
+            Capture '14b-packin-checked' $h
+            CheckboxPixels $tree 'checked'
+            Check ([GUI]::MouseClick(($rect[0]+[int]($rect[2]/2)),($rect[1]+[int]($rect[3]/2)))) 'uncheck native parent checkbox'
+            Start-Sleep -Milliseconds 200
+            Check ([GUI]::TreeState($tree) -eq 1) 'native checkbox clears'
+
             TreeKey $tree 39
             TreeKey $tree 40
             TreeKey $tree 32
             [void](FindChild $h '已选择 1 个文件夹，共 2 个待恢复文件')
+            Check ([GUI]::TreeState($tree) -eq 3) 'native partial index'
+            Check ([GUI]::TreeState($tree,$true) -eq 2) 'native checked child'
             Capture '15-packin-partial-selection' $h
+            CheckboxPixels $tree 'partial'
             Click $h (Id $h 302)
             $detail=Window $p 'PackOut - PackIn 详细信息'
             [void](FindChild $detail '01 (1).flac')

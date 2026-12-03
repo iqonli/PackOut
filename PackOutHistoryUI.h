@@ -204,17 +204,45 @@ struct PackInDetail {
 };
 struct PackInWindow {
     struct Row{HistoryOperation* op=nullptr;HistoryRoot* root=nullptr;HTREEITEM item=nullptr;};
-    HistoryStore& store;HWND wnd{},tree{},summary{},details{},execute{};HIMAGELIST states=nullptr;std::deque<Row> rows;PackInSelection selected;bool busy=false;
+    HistoryStore& store;HWND wnd{},tree{},summary{},details{},execute{};HIMAGELIST states=nullptr;WNDPROC originalTreeProc=nullptr;bool checkboxPressed=false;std::deque<Row> rows;PackInSelection selected;bool busy=false;
     explicit PackInWindow(HistoryStore& s):store(s){}
     ~PackInWindow(){if(IsWindow(wnd))DestroyWindow(wnd);if(states){using Fn=BOOL(WINAPI*)(HIMAGELIST);auto f=reinterpret_cast<Fn>(GetProcAddress(controlsModule(),"ImageList_Destroy"));if(f)f(states);}}
     static std::wstring shortName(const fs::path& p){auto s=p.filename().wstring();if(s.size()>28)s=s.substr(0,27)+L"…";return s;}
+    // Ask Common Controls itself to draw all three checkbox states.
+    // Never mix TVS_CHECKBOXES with the extended checkbox style.
     bool makeStates(){
-        using Create=HIMAGELIST(WINAPI*)(int,int,UINT,int,int);using Add=int(WINAPI*)(HIMAGELIST,HBITMAP,COLORREF);
-        auto create=reinterpret_cast<Create>(GetProcAddress(controlsModule(),"ImageList_Create"));auto add=reinterpret_cast<Add>(GetProcAddress(controlsModule(),"ImageList_AddMasked"));
-        if(!create||!add)return false;int sz=uiScale(16);states=create(sz,sz,ILC_COLOR24|ILC_MASK,3,1);if(!states)return false;
-        HDC screen=GetDC(wnd),dc=CreateCompatibleDC(screen);BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=sz;bi.bmiHeader.biHeight=-sz;bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=24;bi.bmiHeader.biCompression=BI_RGB;void* pixels=nullptr;HBITMAP b=CreateDIBSection(screen,&bi,DIB_RGB_COLORS,&pixels,nullptr,0);if(!dc||!b){if(b)DeleteObject(b);if(dc)DeleteDC(dc);ReleaseDC(wnd,screen);return false;}auto old=SelectObject(dc,b);HBRUSH mask=CreateSolidBrush(RGB(255,0,255));
-        for(int i=0;i<3;++i){RECT rc{0,0,sz,sz};FillRect(dc,&rc,mask);InflateRect(&rc,-1,-1);DrawFrameControl(dc,&rc,DFC_BUTTON,i==2?(DFCS_BUTTON3STATE|DFCS_CHECKED):DFCS_BUTTONCHECK|(i?DFCS_CHECKED:0));if(add(states,b,RGB(255,0,255))<0){SelectObject(dc,old);DeleteObject(mask);DeleteObject(b);DeleteDC(dc);ReleaseDC(wnd,screen);return false;}}
-        SelectObject(dc,old);DeleteObject(mask);DeleteObject(b);DeleteDC(dc);ReleaseDC(wnd,screen);SendMessageW(tree,TVM_SETIMAGELIST,TVSIL_STATE,reinterpret_cast<LPARAM>(states));return true;
+        SendMessageW(tree,TVM_SETEXTENDEDSTYLE,TVS_EX_PARTIALCHECKBOXES,TVS_EX_PARTIALCHECKBOXES);
+        states=reinterpret_cast<HIMAGELIST>(SendMessageW(tree,TVM_GETIMAGELIST,TVSIL_STATE,0));
+        using Count=int(WINAPI*)(HIMAGELIST);
+        auto count=reinterpret_cast<Count>(GetProcAddress(controlsModule(),"ImageList_GetImageCount"));
+        if(!states||!count||count(states)<3)return false;
+        if(!SetPropW(tree,L"PackOut.PackIn.Owner",this))return false;
+        originalTreeProc=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(tree,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(treeProc)));
+        if(!originalTreeProc){RemovePropW(tree,L"PackOut.PackIn.Owner");return false;}
+        return true;
+    }
+    static LRESULT CALLBACK treeProc(HWND w,UINT m,WPARAM wp,LPARAM lp){
+        auto* d=static_cast<PackInWindow*>(GetPropW(w,L"PackOut.PackIn.Owner"));
+        if(!d)return DefWindowProcW(w,m,wp,lp);
+        // Keep selection ownership in PackIn, not in the native default
+        // two-state toggle. The native control only renders the state images.
+        if(m==WM_LBUTTONDOWN||m==WM_LBUTTONDBLCLK){
+            TVHITTESTINFO hit{};hit.pt.x=static_cast<short>(LOWORD(lp));hit.pt.y=static_cast<short>(HIWORD(lp));
+            SendMessageW(w,TVM_HITTEST,0,reinterpret_cast<LPARAM>(&hit));
+            if(hit.flags&TVHT_ONITEMSTATEICON){
+                SetFocus(w);d->checkboxPressed=true;
+                if(m==WM_LBUTTONDOWN)if(auto* r=d->itemRow(hit.hItem))d->toggle(*r);
+                return 0;
+            }
+        }
+        if(m==WM_LBUTTONUP&&d->checkboxPressed){d->checkboxPressed=false;return 0;}
+        if(m==WM_KEYDOWN&&wp==VK_SPACE){
+            if(!(lp&(1LL<<30)))if(auto* r=d->itemRow(reinterpret_cast<HTREEITEM>(SendMessageW(w,TVM_GETNEXTITEM,TVGN_CARET,0))))d->toggle(*r);
+            return 0;
+        }
+        if((m==WM_CHAR||m==WM_KEYUP)&&wp==VK_SPACE)return 0;
+        if(m==WM_NCDESTROY){auto proc=d->originalTreeProc;RemovePropW(w,L"PackOut.PackIn.Owner");return CallWindowProcW(proc,w,m,wp,lp);}
+        return CallWindowProcW(d->originalTreeProc,w,m,wp,lp);
     }
     std::vector<HistoryRoot*> selectable(const Row& row){
         std::vector<HistoryRoot*> v;if(row.root){if(historyPending(*row.root))v.push_back(row.root);}
@@ -299,8 +327,6 @@ struct PackInWindow {
         if(m==WM_NOTIFY&&reinterpret_cast<NMHDR*>(lp)->hwndFrom==d->tree){
             auto code=reinterpret_cast<NMHDR*>(lp)->code;
             if(code==NM_CUSTOMDRAW)return d->draw(reinterpret_cast<NMTVCUSTOMDRAW*>(lp));
-            if(code==NM_CLICK){TVHITTESTINFO hit{};GetCursorPos(&hit.pt);ScreenToClient(d->tree,&hit.pt);SendMessageW(d->tree,TVM_HITTEST,0,reinterpret_cast<LPARAM>(&hit));if(hit.flags&TVHT_ONITEMSTATEICON){if(auto* r=d->itemRow(hit.hItem))d->toggle(*r);return 1;}}
-            if(code==TVN_KEYDOWN&&reinterpret_cast<NMTVKEYDOWN*>(lp)->wVKey==VK_SPACE){if(auto* r=d->itemRow(reinterpret_cast<HTREEITEM>(SendMessageW(d->tree,TVM_GETNEXTITEM,TVGN_CARET,0))))d->toggle(*r);return 1;}
             if(code==NM_DBLCLK){d->showDetails();return 0;}
         }
         if(m==WM_COMMAND){if(LOWORD(wp)==302)d->showDetails();else if(LOWORD(wp)==303)d->runSelected();return 0;}

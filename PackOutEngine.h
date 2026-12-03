@@ -2,6 +2,7 @@
 #include <deque>
 #include <tuple>
 #include <richedit.h>
+#include <commdlg.h>
 #include <map>
 #include <set>
 #include <memory>
@@ -74,9 +75,11 @@ static int links(HWND parent,const wchar_t* title,const std::wstring& main,const
                  const std::vector<std::wstring>& choices,const wchar_t* check=nullptr,bool* checked=nullptr,int defaultChoice=0) {
     std::vector<TASKDIALOG_BUTTON> b;for(size_t i=0;i<choices.size();++i)b.push_back({100+static_cast<int>(i),choices[i].c_str()});
     TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=parent;c.pszWindowTitle=title;c.pszMainInstruction=main.c_str();
-    c.pszContent=detail.empty()?nullptr:detail.c_str();c.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
+    c.pszContent=detail.empty()?nullptr:detail.c_str();c.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION|TDF_POSITION_RELATIVE_TO_WINDOW;
     if(check){c.pszVerificationText=check;if(checked&&*checked)c.dwFlags|=TDF_VERIFICATION_FLAG_CHECKED;}
-    c.pButtons=b.data();c.cButtons=static_cast<UINT>(b.size());c.nDefaultButton=100+defaultChoice;c.cxWidth=370;
+    c.pButtons=b.data();c.cButtons=static_cast<UINT>(b.size());c.nDefaultButton=100+defaultChoice;
+    // cxWidth is expressed in dialog units, not pixels.
+    c.cxWidth=choices.size()==2&&!check?175:detail.empty()?215:245;
     using Fn=HRESULT(WINAPI*)(const TASKDIALOGCONFIG*,int*,int*,BOOL*);
     auto mod=controlsModule();auto f=mod?reinterpret_cast<Fn>(GetProcAddress(mod,"TaskDialogIndirect")):nullptr;
     if(!f&&mod){using V=HRESULT(CALLBACK*)(DLLVERSIONINFO*);auto v=reinterpret_cast<V>(GetProcAddress(mod,"DllGetVersion"));DLLVERSIONINFO i{};i.cbSize=sizeof(i);if(v&&SUCCEEDED(v(&i))&&(i.dwMajorVersion>6||(i.dwMajorVersion==6&&i.dwMinorVersion>=10)))f=reinterpret_cast<Fn>(GetProcAddress(mod,MAKEINTRESOURCEA(345)));}
@@ -131,16 +134,16 @@ struct InputDialog {
         if(msg==WM_NCCREATE){d=static_cast<InputDialog*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(d));d->wnd=w;}
         if(!d)return DefWindowProcW(w,msg,wp,lp);
         if(msg==WM_CREATE){
-            control(w,L"STATIC",d->pattern?L"设置重命名内容":L"设置路径分隔符",0,16,14,490,24);
-            d->edit=control(w,L"EDIT",d->value,WS_TABSTOP|ES_AUTOHSCROLL,16,42,490,26,10,WS_EX_CLIENTEDGE);
+            control(w,L"STATIC",d->pattern?L"设置重命名内容":L"设置路径分隔符",0,14,12,402,22);
+            d->edit=control(w,L"EDIT",d->value,WS_TABSTOP|ES_AUTOHSCROLL,14,37,402,26,10,WS_EX_CLIENTEDGE);
             SendMessageW(d->edit,EM_LIMITTEXT,512,0);
-            int y=82;
-            if(d->pattern){control(w,L"STATIC",L"%filename%    文件名（不含扩展名）\r\n%index%       1 2 34 567\r\n%index00%     01 02 34 567\r\n%index000%    001 002 034 567",0,16,y,490,92);y+=100;}
-            control(w,L"STATIC",L"预览",0,16,y,490,22);
-            d->preview=control(w,L"STATIC",L"",SS_LEFT,16,y+25,490,112);
-            control(w,L"BUTTON",L"上一步",WS_TABSTOP,248,y+150,80,28,11);
-            d->ok=control(w,L"BUTTON",L"确定",WS_TABSTOP|BS_DEFPUSHBUTTON,336,y+150,80,28,IDOK);
-            control(w,L"BUTTON",L"取消",WS_TABSTOP,424,y+150,80,28,IDCANCEL);d->update();return 0;
+            int y=75;
+            if(d->pattern){control(w,L"STATIC",L"%filename%    文件名（不含扩展名）\r\n%index%       1 2 34 567\r\n%index00%     01 02 34 567\r\n%index000%    001 002 034 567",0,14,y,402,82);y+=88;}
+            control(w,L"STATIC",L"预览",0,14,y,402,21);
+            d->preview=control(w,L"STATIC",L"",SS_LEFT,14,y+23,402,100);
+            control(w,L"BUTTON",L"上一步",WS_TABSTOP,174,y+132,76,26,11);
+            d->ok=control(w,L"BUTTON",L"确定",WS_TABSTOP|BS_DEFPUSHBUTTON,256,y+132,76,26,IDOK);
+            control(w,L"BUTTON",L"取消",WS_TABSTOP,338,y+132,76,26,IDCANCEL);d->update();return 0;
         }
         if(msg==WM_COMMAND){if(LOWORD(wp)==10&&HIWORD(wp)==EN_CHANGE&&d->preview)d->update();
             else if(LOWORD(wp)==IDOK&&IsWindowEnabled(d->ok)){d->result=1;DestroyWindow(w);}
@@ -150,7 +153,7 @@ struct InputDialog {
     }
     int run(bool p,std::wstring& v) {
         pattern=p;value=v;WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.Input";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
-        RECT r{0,0,uiScale(524),uiScale(p?480:380)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
+        RECT r{0,0,uiScale(430),uiScale(p?334:246)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
         wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,L"PackOut.Input",L"重命名",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
         if(!wnd)return -1;SetForegroundWindow(wnd);SetFocus(edit);MSG m;
         while(IsWindow(wnd)&&GetMessageW(&m,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&m)){TranslateMessage(&m);DispatchMessageW(&m);}
@@ -212,16 +215,16 @@ struct Progress {
     }
     bool create() {
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.Progress";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
-        wnd=CreateWindowExW(0,c.lpszClassName,L"PackOut",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,uiScale(640),uiScale(265),nullptr,nullptr,c.hInstance,this);
+        wnd=CreateWindowExW(0,c.lpszClassName,L"PackOut",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,uiScale(520),uiScale(230),nullptr,nullptr,c.hInstance,this);
         if(!wnd)return false;
-        modeLabel=control(wnd,L"STATIC",std::wstring(L"MODE=")+modeName(mode),0,16,15,600,24);
-        current=control(wnd,L"STATIC",L"正在扫描…",SS_PATHELLIPSIS,16,48,600,24);
-        percent=control(wnd,L"STATIC",L"",0,16,80,600,22);
-        bar=control(wnd,PROGRESS_CLASSW,L"",PBS_MARQUEE,16,105,590,24);
+        modeLabel=control(wnd,L"STATIC",std::wstring(L"MODE=")+modeName(mode),0,14,12,480,22);
+        current=control(wnd,L"STATIC",L"正在扫描…",SS_PATHELLIPSIS,14,39,480,22);
+        percent=control(wnd,L"STATIC",L"",0,14,65,480,20);
+        bar=control(wnd,PROGRESS_CLASSW,L"",PBS_MARQUEE,14,86,474,20);
         if(bar)SendMessageW(bar,PBM_SETMARQUEE,TRUE,35);
-        amount=control(wnd,L"STATIC",L"",0,16,140,590,22);
-        successLabel=control(wnd,L"STATIC",L"SUCCESS=0",0,16,175,190,24);
-        failureLabel=control(wnd,L"STATIC",L"FAILED=0",0,215,175,190,24);
+        amount=control(wnd,L"STATIC",L"",0,14,116,474,20);
+        successLabel=control(wnd,L"STATIC",L"SUCCESS=0",0,14,145,174,22);
+        failureLabel=control(wnd,L"STATIC",L"FAILED=0",0,196,145,174,22);
         SetForegroundWindow(wnd);return true;
     }
     void update(const fs::path* p=nullptr,bool force=false) {
@@ -255,17 +258,17 @@ struct Progress {
         }
         if(!out.empty()||(!failed&&!warnings&&!skipped&&!cancel)){DestroyWindow(wnd);return cancel?2:failed?1:0;}
         for(HWND c:{current,percent,bar,amount})ShowWindow(c,SW_HIDE);
-        SetWindowPos(wnd,nullptr,0,0,uiScale(680),uiScale(560),SWP_NOMOVE|SWP_NOZORDER);
-        summaryLabel=control(wnd,L"STATIC",L"TOTAL="+std::to_wstring(success+failed+duplicate+skipped),0,16,48,600,24);
-        MoveWindow(successLabel,uiScale(16),uiScale(80),uiScale(180),uiScale(24),TRUE);MoveWindow(failureLabel,uiScale(210),uiScale(80),uiScale(180),uiScale(24),TRUE);
+        SetWindowPos(wnd,nullptr,0,0,uiScale(560),uiScale(465),SWP_NOMOVE|SWP_NOZORDER);
+        summaryLabel=control(wnd,L"STATIC",L"TOTAL="+std::to_wstring(success+failed+duplicate+skipped),0,14,39,520,22);
+        MoveWindow(successLabel,uiScale(14),uiScale(65),uiScale(158),uiScale(22),TRUE);MoveWindow(failureLabel,uiScale(180),uiScale(65),uiScale(158),uiScale(22),TRUE);
         SetWindowTextW(successLabel,(L"SUCCESS="+std::to_wstring(success)).c_str());SetWindowTextW(failureLabel,(L"FAILED="+std::to_wstring(failed)).c_str());
-        duplicateLabel=control(wnd,L"STATIC",L"DUPLICATE="+std::to_wstring(duplicate),0,16,112,180,24);
-        warningLabel=control(wnd,L"STATIC",L"WARNING="+std::to_wstring(warnings),0,210,112,180,24);
+        duplicateLabel=control(wnd,L"STATIC",L"DUPLICATE="+std::to_wstring(duplicate),0,14,91,158,22);
+        warningLabel=control(wnd,L"STATIC",L"WARNING="+std::to_wstring(warnings),0,180,91,158,22);
         InvalidateRect(warningLabel,nullptr,TRUE);
-        control(wnd,L"STATIC",L"SKIPPED="+std::to_wstring(skipped),0,405,112,200,24);
-        control(wnd,L"STATIC",L"详细信息",0,16,144,620,22);
+        control(wnd,L"STATIC",L"SKIPPED="+std::to_wstring(skipped),0,346,91,180,22);
+        control(wnd,L"STATIC",L"详细信息",0,14,118,520,20);
         static HMODULE rich=LoadLibraryW(L"Msftedit.dll");
-        reportBox=control(wnd,rich?L"RICHEDIT50W":L"EDIT",log,ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|WS_VSCROLL|WS_TABSTOP,16,170,630,280,0,WS_EX_CLIENTEDGE);
+        reportBox=control(wnd,rich?L"RICHEDIT50W":L"EDIT",log,ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|WS_VSCROLL|WS_TABSTOP,14,142,518,222,0,WS_EX_CLIENTEDGE);
         if(rich&&reportBox){
             // RichEdit stores paragraph breaks differently from WM_GETTEXT.
             // Use its native search positions instead of indexing a CRLF string.
@@ -287,9 +290,9 @@ struct Progress {
             SendMessageW(reportBox,EM_SETREADONLY,TRUE,0);
             InvalidateRect(reportBox,nullptr,TRUE);
         }
-        control(wnd,L"BUTTON",L"复制报告",WS_TABSTOP,300,466,104,30,201);
-        auto open=control(wnd,L"BUTTON",L"打开文件夹",WS_TABSTOP,412,466,120,30,202);EnableWindow(open,!destinations.empty());
-        control(wnd,L"BUTTON",L"关闭",BS_DEFPUSHBUTTON|WS_TABSTOP,540,466,104,30,IDCLOSE);
+        control(wnd,L"BUTTON",L"复制报告",WS_TABSTOP,226,377,92,28,201);
+        auto open=control(wnd,L"BUTTON",L"打开文件夹",WS_TABSTOP,326,377,106,28,202);EnableWindow(open,!destinations.empty());
+        control(wnd,L"BUTTON",L"关闭",BS_DEFPUSHBUTTON|WS_TABSTOP,440,377,92,28,IDCLOSE);
         MSG m;while(IsWindow(wnd)&&GetMessageW(&m,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&m)){TranslateMessage(&m);DispatchMessageW(&m);}
         return cancel?2:failed?1:0;
     }

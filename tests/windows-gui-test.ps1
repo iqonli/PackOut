@@ -34,6 +34,7 @@ public static class GUI {
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr w,out RECT r);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
+    public static bool MouseClick(int x,int y){if(!SetCursorPos(x,y))return false;mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);return true;}
     [StructLayout(LayoutKind.Sequential)] public struct RECT {public int Left,Top,Right,Bottom;}
     public static string Class(IntPtr w){var b=new StringBuilder(256);GetClassName(w,b,b.Capacity);return b.ToString();}
     public static string Title(IntPtr w){var b=new StringBuilder(4096);GetWindowText(w,b,b.Capacity);return b.ToString();}
@@ -76,18 +77,33 @@ function UiFind([IntPtr]$h,[string]$name,[string]$kind=''){
     }while((Get-Date) -lt $until)
     throw "UI Automation control not found: $name / $kind"
 }
+function UiPhysicalClick([IntPtr]$h,$element,[bool]$left=$false){
+    [GUI]::SetForegroundWindow($h)|Out-Null
+    Start-Sleep -Milliseconds 140
+    $r=$element.Current.BoundingRectangle
+    if($r.IsEmpty -or $r.Width -lt 1 -or $r.Height -lt 1){throw "No on-screen bounds for $($element.Current.Name)"}
+    $x=if($left){$r.Left+[Math]::Min(10,$r.Width/2)}else{$r.Left+$r.Width/2}
+    $y=$r.Top+$r.Height/2
+    Check ([GUI]::MouseClick([int]$x,[int]$y)) "desktop click $($element.Current.Name) at $([int]$x),$([int]$y)"
+    Start-Sleep -Milliseconds 250
+}
 function UiClick([IntPtr]$h,[string]$name){
-    $e=UiFind $h $name 'Button'
-    $pattern=$e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    $pattern.Invoke()
-    Log "PASS: invoked UIA command link: $name"
-    Start-Sleep -Milliseconds 180
+    # TaskDialog exposes its command links as Pane, not Button.
+    $e=UiFind $h $name
+    UiPhysicalClick $h $e
 }
 function UiCheck([IntPtr]$h,[string]$name){
     $e=UiFind $h $name 'CheckBox'
     $pattern=$e.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
-    if($pattern.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On){$pattern.Toggle()}
-    Check ($pattern.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) "checked $name"
+    if($pattern.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On){UiPhysicalClick $h $e $true}
+    $until=(Get-Date).AddSeconds(3)
+    do{
+        $e=UiFind $h $name 'CheckBox'
+        $pattern=$e.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        if($pattern.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On){Log "PASS: checked $name";return}
+        Start-Sleep -Milliseconds 80
+    }while((Get-Date) -lt $until)
+    throw "Checkbox did not enter checked state: $name"
 }
 function DumpUi([IntPtr]$h){
     foreach($e in (UiElements $h)){
@@ -135,7 +151,7 @@ function Capture([string]$name,[IntPtr]$h=[IntPtr]::Zero){
         $colors=[Collections.Generic.HashSet[int]]::new()
         for($y=0;$y -lt $bmp.Height;$y+=20){for($x=0;$x -lt $bmp.Width;$x+=20){[void]$colors.Add($bmp.GetPixel($x,$y).ToArgb())}}
         $titles=@(Get-Process|Where-Object {$_.MainWindowTitle}|ForEach-Object {$_.MainWindowTitle})
-        $shots.Add([ordered]@{file="$name.png";width=$bounds.Width;height=$bounds.Height;x=$bounds.Left;y=$bounds.Top;sampleColors=$colors.Count;window=if($h -ne [IntPtr]::Zero){[GUI]::Title($h)}else{''};titles=$titles;sha256=(Get-FileHash $file -Algorithm SHA256).Hash})
+        $shots.Add([ordered]@{file="$name.png";width=$bounds.Width;height=$bounds.Height;x=$bounds.Left;y=$bounds.Top;sampleColors=$colors.Count;window=if($h -ne [IntPtr]::Zero){[GUI]::Title($h)}else{''};windowBounds=if($h -ne [IntPtr]::Zero){try{$r=[System.Windows.Automation.AutomationElement]::FromHandle($h).Current.BoundingRectangle;@{x=$r.X;y=$r.Y;width=$r.Width;height=$r.Height}}catch{$null}}else{$null};titles=$titles;sha256=(Get-FileHash $file -Algorithm SHA256).Hash})
         Log "FULL DESKTOP: $name.png $($bounds.Width)x$($bounds.Height), colors=$($colors.Count)"
         if($colors.Count -lt 3){throw 'Desktop capture is blank or uniform'}
     }finally{$graphics.Dispose();$bmp.Dispose()}
@@ -153,6 +169,7 @@ function Case([string]$name,[scriptblock]$body){
     }
 }
 try{
+    Remove-Item -LiteralPath "HKCU:\Software\IQ Online Studio\PackOut" -Recurse -Force -ErrorAction SilentlyContinue
     Log "Runner OS: $([Environment]::OSVersion.VersionString); interactive=$([Environment]::UserInteractive); session=$((Get-Process -Id $PID).SessionId)"
     Case 'Full virtual desktop baseline' {Capture '00-desktop'}
     Case 'File conflict: command links, apply all, rename' {
@@ -211,11 +228,11 @@ try{
         $a=Join-Path $root 'pattern\A'
         Put "$a\Music.flac" 'first';Put "$a\Music\Music.flac" 'second'
         $p=Launch @('--takeout',$a)
-        $h=Window $p 'PackOut - TakeOut' '若文件完全相同'
+        $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
         UiClick $h '原文件名，有较深层同名文件时重命名到“相对路径/文件名”'
         $h=Window $p '重命名' '设置路径分隔符'
         Click $h (Id $h 11)
-        $h=Window $p 'PackOut - TakeOut' '若文件完全相同'
+        $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
         UiClick $h '原文件名，有同名文件时重命名'
         $h=Window $p '重命名' '设置重命名内容'
         Capture '08-rename-default' $h

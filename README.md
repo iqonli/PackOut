@@ -1,41 +1,36 @@
-# PackOut 2.0.2
+# PackOut 2.1.0
 
-把一个文件夹的内容提升到上一级目录，不拆散内部的子文件夹，也不解压压缩包。
+三种文件夹右键操作，单 EXE，支持 x64 / x86。原版 PackOut.cpp 保留。
 
-- **AutoDel**：移动内容，成功后删除空源文件夹。
-- **Copy**：复制内容，保留源文件夹。
+- AutoDel：移动第一层内容，保留内部层级；确认成功的源文件删除，未确认的保留，只有空文件夹才删除。
+- Copy：复制第一层内容，保留内部层级及源文件夹。
+- TakeOut：递归提取全部文件到同级新文件夹，源文件不变。支持合并多个源目录、三种命名规则及可选内容去重。
 
-`PackOut2.cpp` 是 C++17 单文件程序，使用 Windows Shell `IFileOperation` 的进度、冲突及错误处理界面，支持 Unicode 路径，无第三方依赖，也不生成 BAT。原版 `PackOut.cpp` 和 v1.0 Release 保留。
+双击打开控制台菜单，选择设置安装或卸载三个 HKLM 右键项。使用 COM LocalServer / IExecuteCommand / IObjectWithSelection / Player，一次取得 Explorer 的全部选中项；不设程序数量上限。安装需要管理员权限，执行文件操作不主动提权。EXE 须放在所有用户可访问的固定位置。Windows 11 传统菜单可见性由系统控制。
 
-## 使用
+## 命令行
 
-双击 EXE 进入 VeryLow 风格数字菜单；选择「设置」即可为所有用户安装或卸载右键菜单（HKLM，必要时弹出 UAC 提权）。也可以在终端中使用：
+    PackOut2.exe --autodel "D:\A"
+    PackOut2.exe --copy "D:\A" "D:\B"
+    PackOut2.exe --batch-autodel "D:\A" "D:\B"
+    PackOut2.exe --batch-copy --list="D:\folders.txt"
+    PackOut2.exe --takeout "D:\A"
+    PackOut2.exe --batch-takeout "D:\A" "D:\B"
+    PackOut2.exe --install
+    PackOut2.exe --uninstall
 
-```cmd
-PackOut2-x64.exe --autodel "D:\Downloads\Package"
-PackOut2-x64.exe --copy "D:\Downloads\Package"
-PackOut2-x64.exe --install
-PackOut2-x64.exe --uninstall
-```
+--list= 读取 UTF-8（允许 BOM）文本，每行一个目录。多个目录按传入顺序处理。命令行可选预设：--conflict=replace|rename|dedup|skip，--folder-conflict=merge|rename|skip；TakeOut --name=original|shallow|path、--pattern=、--separator=、--merge、--dedup。提供任意 TakeOut 命名预设时跳过设置窗口。--report= 写 UTF-8 报告并不等待最终报告窗口，适合自动化；退出码 0 成功、1 失败、2 取消或参数错误。
 
-资源管理器右键文件夹直接显示 `PackOut - AutoDel 自动删除原文件夹` 和 `PackOut - Copy 仅复制`，不再使用二级菜单。升级后重新安装右键菜单，会移除旧版的本机及当前用户 PackOut 菜单；其他用户以前单独注册的 HKCU 菜单需由该用户清理。普通文件操作不主动提权。请将 EXE 放在所有需要使用的用户均可访问的固定位置。正常执行不弹出 PackOut 确认，完成后自动退出；文件冲突交给 Windows Shell。部分失败时显示 `SUCCESS` / `FAILED` 和「打开文件夹」。
+## 文件规则
 
-## 操作规则
+含隐藏及系统属性文件。不跟随重解析点，不拆开压缩包。AutoDel/Copy 同名冲突采用自制命令链接弹窗，支持对所有当前项目执行此操作。重名保留副本追加 (n)。相同文件比较先检查字节数，再计算 XXH3-128；AutoDel 删除重复源文件之前还需逐字节确认，存在附加数据流或无法确定时保留或重命名。普通复制使用 CopyFileExW 写入独占命名的临时文件，成功后提交；取消时清理未完成的临时文件。源目录重叠时跳过重复子任务，目标不得位于选中的源目录中。
 
-只枚举源目录的**直接子项**，子目录由 Shell 处理。如果同名文件或文件夹已存在，按系统冲突窗口的选择执行。
+TakeOut 采用 StrCmpLogicalW 自然名称排序，先文件后目录。原名冲突按模板重命名及全路径模式为 DFS，较深层冲突使用相对路径模式为 BFS。模板 %filename% 不含扩展名，%index% 从 1 起，%index00%、%index000% 等指定最小位数。路径分隔符默认下划线。压平重名追加 (n)，过长截断并警告。合并目录名为 A and n folders (TakeOut)，n 是其余目录数，独立目录名 A (TakeOut)。存在同名目录则追加 (n)。合并去重作用域为共同输出目录，分别处理时每个输出目录独立。
 
-AutoDel 只使用 `RemoveDirectoryW` 删除空源目录，不会递归删除剩余数据。跳过、取消或发生错误时，剩余内容保留；已移动的文件不自动回滚。
-
-`SUCCESS` / `FAILED` 按直接子项计数，嵌套目录作为一个项目。根目录、源目录自身是重解析点、会将子项移到源目录自身的情况不处理。
+进度统一按逻辑字节数显示（B/KiB/MiB/GiB/TiB），已完成移动、跳过及失败计入已处理进度；取消停止后续任务。报告分别统计 SUCCESS、FAILED、DUPLICATE、SKIPPED、WARNING。成功且无警告自动关闭，其他情况保留报告。文件错误不会中断后续任务。
 
 ## 构建
 
-GitHub Actions 使用 MSVC 编译 x64 和 x86，Artifacts 保留 3 天。手动编译：
+MSVC C++17，/MT，内嵌 Common Controls v6 清单，动态调用 TaskDialog，保留 2.0.1 序数 345 启动兼容处理。xxHash 0.8.3（BSD-2-Clause，third_party/xxhash.h 内含许可证）静态编译，无第三方运行时依赖。Windows 7 及 Windows 10 实机兼容性仍需实际验证。
 
-```cmd
-cl /nologo /std:c++17 /EHsc /W4 /utf-8 /O2 /MT PackOut2.cpp /Fe:PackOut2.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
-```
-
-2.0.1 修复 Common Controls 序数 345 导致的启动失败，任务对话框改为运行时加载，无法加载时使用 MessageBox。构建检查嵌入的 v6 清单及静态导入表。
-
-Windows 7 的兼容性需在对应系统中验证。实机文件操作测试优先使用临时目录。
+    cl /nologo /std:c++17 /EHsc /W4 /utf-8 /O2 /MT PackOut2.cpp /Fe:PackOut2.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED

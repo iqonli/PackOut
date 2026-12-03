@@ -1,4 +1,4 @@
-// PackOut 2.0.2 - single-file Windows Shell utility, C++17.
+// PackOut 2.1.0 - native Windows file utility, C++17.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define UNICODE
@@ -34,23 +34,14 @@ using Microsoft::WRL::ComPtr;
 static constexpr wchar_t SHELL_KEY[] = L"Software\\Classes\\Directory\\shell";
 static constexpr wchar_t AUTODEL_KEY[] = L"PackOut.AutoDel";
 static constexpr wchar_t COPY_KEY[] = L"PackOut.Copy";
-enum class Mode { AutoDel, Copy };
-
-struct Item {
-    fs::path source;
-    fs::path target;
-    fs::path actual;
-    bool queued = false;
-    bool reported = false;
-    HRESULT status = E_PENDING;
+static constexpr wchar_t TAKEOUT_KEY[] = L"PackOut.TakeOut";
+static const CLSID clsids[] = {
+    {0xfce1b11a,0x5727,0x4b84,{0x91,0xdd,0x67,0x6e,0x5c,0xe0,0x21,0x01}},
+    {0xfce1b11a,0x5727,0x4b84,{0x91,0xdd,0x67,0x6e,0x5c,0xe0,0x21,0x02}},
+    {0xfce1b11a,0x5727,0x4b84,{0x91,0xdd,0x67,0x6e,0x5c,0xe0,0x21,0x03}}
 };
-struct Job {
-    fs::path source;
-    fs::path parent;
-    std::vector<Item> items;
-    size_t success = 0, failed = 0;
-    bool cancelled = false;
-};
+static std::wstring clsidText(int index){wchar_t s[40]{};StringFromGUID2(clsids[index],s,40);return s;}
+enum class Mode { AutoDel, Copy, TakeOut };
 
 static std::wstring errorText(DWORD code) {
     LPWSTR raw = nullptr;
@@ -154,23 +145,30 @@ static DWORD deleteMenuKey(HKEY shell, const wchar_t* name) {
     return rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND
         ? ERROR_SUCCESS : static_cast<DWORD>(rc);
 }
-static DWORD createMenuEntry(HKEY shell, const wchar_t* name, const wchar_t* label,
-                             const wchar_t* argument, const std::wstring& exe) {
-    HKEY key = nullptr, command = nullptr;
-    LONG rc = RegCreateKeyExW(shell, name, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr);
-    if (rc != ERROR_SUCCESS) return static_cast<DWORD>(rc);
-    DWORD error = writeReg(key, nullptr, label);
-    if (error == ERROR_SUCCESS) error = writeReg(key, L"Icon", L"\"" + exe + L"\",0");
-    if (error == ERROR_SUCCESS) {
-        error = static_cast<DWORD>(RegCreateKeyExW(key, L"command", 0, nullptr, 0,
-                                                  KEY_SET_VALUE, nullptr, &command, nullptr));
-        if (error == ERROR_SUCCESS) {
-            error = writeReg(command, nullptr, L"\"" + exe + L"\" " + argument + L" \"%1\"");
-            RegCloseKey(command);
-        }
-    }
-    RegCloseKey(key);
-    return error;
+static DWORD createMenuEntry(HKEY shell,const wchar_t* name,const wchar_t* label,int index,const std::wstring& exe) {
+    DWORD error=deleteMenuKey(shell,name);if(error!=ERROR_SUCCESS)return error;
+    HKEY key=nullptr,command=nullptr;
+    LONG rc=RegCreateKeyExW(shell,name,0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(rc!=ERROR_SUCCESS)return static_cast<DWORD>(rc);
+    error=writeReg(key,nullptr,label);
+    if(!error)error=writeReg(key,L"Icon",L"\""+exe+L"\",0");
+    if(!error)error=writeReg(key,L"MultiSelectModel",L"Player");
+    if(!error){
+        error=static_cast<DWORD>(RegCreateKeyExW(key,L"command",0,nullptr,0,KEY_SET_VALUE,nullptr,&command,nullptr));
+        if(!error){error=writeReg(command,L"DelegateExecute",clsidText(index));RegCloseKey(command);}
+    }RegCloseKey(key);return error;
+}
+static DWORD registerServer(bool install,const std::wstring& exe,REGSAM view) {
+    HKEY root=nullptr;LONG rc=RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Classes\\CLSID",0,KEY_READ|KEY_WRITE|DELETE|view,&root);
+    if(rc!=ERROR_SUCCESS)return static_cast<DWORD>(rc);
+    DWORD result=ERROR_SUCCESS;
+    for(int i=0;i<3;++i){
+        auto id=clsidText(i);
+        if(!install){DWORD e=deleteMenuKey(root,id.c_str());if(!result)result=e;continue;}
+        HKEY key=nullptr,server=nullptr;DWORD e=static_cast<DWORD>(RegCreateKeyExW(root,id.c_str(),0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr));
+        if(!e){e=writeReg(key,nullptr,L"PackOut");if(!e)e=static_cast<DWORD>(RegCreateKeyExW(key,L"LocalServer32",0,nullptr,0,KEY_SET_VALUE,nullptr,&server,nullptr));
+            if(!e){e=writeReg(server,nullptr,L"\""+exe+L"\" --com");if(!e)e=writeReg(server,L"ServerExecutable",exe);RegCloseKey(server);}RegCloseKey(key);}
+        if(!result)result=e;
+    }RegCloseKey(root);return result;
 }
 static DWORD removeLegacyUserMenu() {
     HKEY shell = nullptr;
@@ -182,28 +180,21 @@ static DWORD removeLegacyUserMenu() {
     return error;
 }
 static DWORD updateMachineMenu(bool install) {
-    HKEY shell = nullptr;
-    // Use the native registry view for Explorer, including from a 32-bit EXE.
-    LONG rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, SHELL_KEY, 0,
-                           KEY_READ | KEY_WRITE | DELETE | KEY_WOW64_64KEY, &shell);
-    if (!install && (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND)) return ERROR_SUCCESS;
-    if (rc != ERROR_SUCCESS) return static_cast<DWORD>(rc);
-    DWORD error = ERROR_SUCCESS;
-    if (install) {
-        const std::wstring exe = exePath();
-        error = exe.empty() ? ERROR_FILE_NOT_FOUND :
-            createMenuEntry(shell, AUTODEL_KEY, L"PackOut - AutoDel 自动删除原文件夹", L"--autodel", exe);
-        if (error == ERROR_SUCCESS)
-            error = createMenuEntry(shell, COPY_KEY, L"PackOut - Copy 仅复制", L"--copy", exe);
-    } else {
-        error = deleteMenuKey(shell, AUTODEL_KEY);
-        DWORD other = deleteMenuKey(shell, COPY_KEY);
-        if (error == ERROR_SUCCESS) error = other;
+    HKEY shell=nullptr;LONG rc=RegOpenKeyExW(HKEY_LOCAL_MACHINE,SHELL_KEY,0,KEY_READ|KEY_WRITE|DELETE|KEY_WOW64_64KEY,&shell);
+    if(rc!=ERROR_SUCCESS)return static_cast<DWORD>(rc);
+    DWORD error=ERROR_SUCCESS;
+    const wchar_t* names[]={AUTODEL_KEY,COPY_KEY,TAKEOUT_KEY};
+    const wchar_t* labels[]={L"PackOut - AutoDel 自动删除原文件夹",L"PackOut - Copy 仅复制",L"PackOut (TakeOut) - 递归提取所有文件到新文件夹"};
+    if(install){
+        auto exe=exePath();error=exe.empty()?ERROR_FILE_NOT_FOUND:registerServer(true,exe,KEY_WOW64_64KEY);
+        if(!error)error=registerServer(true,exe,KEY_WOW64_32KEY);
+        if(!error)for(int i=0;i<3&&!error;++i)error=createMenuEntry(shell,names[i],labels[i],i,exe);
+    }else{
+        for(auto name:names){DWORD e=deleteMenuKey(shell,name);if(!error)error=e;}
+        for(REGSAM v:{static_cast<REGSAM>(KEY_WOW64_64KEY),static_cast<REGSAM>(KEY_WOW64_32KEY)}){DWORD e=registerServer(false,L"",v);if(!error)error=e;}
     }
-    // Remove the original v1/v2 single menu or submenu after a successful change.
-    if (error == ERROR_SUCCESS) error = deleteMenuKey(shell, L"PackOut");
-    RegCloseKey(shell);
-    return error;
+    if(!error)error=deleteMenuKey(shell,L"PackOut");
+    RegCloseKey(shell);return error;
 }
 static bool isElevated() {
     HANDLE token = nullptr;
@@ -243,218 +234,111 @@ static DWORD requestMenuChange(bool install) {
     return error;
 }
 
-class Sink final : public IFileOperationProgressSink {
-public:
-    explicit Sink(std::vector<Item>& items) : items_(items) {
-        for (size_t i = 0; i < items.size(); ++i)
-            indexes_.emplace(normalizedKey(items[i].source), i);
-    }
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        if (iid == IID_IUnknown || iid == __uuidof(IFileOperationProgressSink)) {
-            *out = static_cast<IFileOperationProgressSink*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override {
-        return static_cast<ULONG>(InterlockedIncrement(&references_));
-    }
-    ULONG STDMETHODCALLTYPE Release() override {
-        ULONG n = static_cast<ULONG>(InterlockedDecrement(&references_));
-        if (n == 0) delete this;
-        return n;
-    }
-    HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem* p, IShellItem*, LPCWSTR) override {
-        rememberSource(p); return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem* p, IShellItem*, LPCWSTR,
-                                            HRESULT hr, IShellItem* out) override {
-        complete(p, hr, out); return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem* p, IShellItem*, LPCWSTR) override {
-        rememberSource(p); return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem* p, IShellItem*, LPCWSTR,
-                                            HRESULT hr, IShellItem* out) override {
-        complete(p, hr, out); return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem*, HRESULT, IShellItem*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR,
-                                          DWORD, HRESULT, IShellItem*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
-private:
-    ~Sink() = default;
-    static fs::path shellPath(IShellItem* item) {
-        if (!item) return {};
-        PWSTR raw = nullptr;
-        if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw))) return {};
-        fs::path path(raw);
-        CoTaskMemFree(raw);
-        return path;
-    }
-    void rememberSource(IShellItem* p) {
-        auto it = indexes_.find(normalizedKey(shellPath(p)));
-        active_ = it == indexes_.end() ? static_cast<size_t>(-1) : it->second;
-    }
-    void complete(IShellItem* p, HRESULT hr, IShellItem* out) {
-        auto it = indexes_.find(normalizedKey(shellPath(p)));
-        size_t index = it == indexes_.end() ? active_ : it->second;
-        active_ = static_cast<size_t>(-1);
-        if (index >= items_.size()) return;
-        Item& item = items_[index];
-        item.reported = true;
-        item.status = hr;
-        if (out) item.actual = shellPath(out);
-    }
-    LONG references_ = 1;
-    std::vector<Item>& items_;
-    std::unordered_map<std::wstring, size_t> indexes_;
-    size_t active_ = static_cast<size_t>(-1);
-};
 
-static bool enumerate(Job& job) {
-    std::error_code ec;
-    fs::directory_iterator it(job.source, ec), end;
-    if (ec) {
-        showError(L"无法读取文件夹", job.source.wstring() + L"\n" + errorText(ec.value()));
-        return false;
+#include "PackOutEngine.h"
+
+// Explorer passes the entire selection to a local EXE COM server.
+struct ShellJob{Mode mode;std::vector<fs::path> paths;};
+static std::deque<ShellJob> shellJobs;
+static LONG shellObjects=0,serverLocks=0;
+class Verb final:public IExecuteCommand,public IObjectWithSelection {
+    LONG refs=1;Mode mode;ComPtr<IShellItemArray> items;bool noUI=false;
+public:
+    explicit Verb(Mode m):mode(m){InterlockedIncrement(&shellObjects);}
+    ~Verb(){InterlockedDecrement(&shellObjects);}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID i,void** p) override{
+        if(!p)return E_POINTER;*p=nullptr;
+        if(i==IID_IUnknown||i==__uuidof(IExecuteCommand))*p=static_cast<IExecuteCommand*>(this);
+        else if(i==__uuidof(IObjectWithSelection))*p=static_cast<IObjectWithSelection*>(this);
+        else return E_NOINTERFACE;AddRef();return S_OK;
     }
-    for (; it != end; it.increment(ec)) {
-        fs::path child = it->path();
-        if (normalizedKey(job.parent / child.filename()) == normalizedKey(job.source)) {
-            ++job.failed;
-            continue;
+    ULONG STDMETHODCALLTYPE AddRef() override{return static_cast<ULONG>(InterlockedIncrement(&refs));}
+    ULONG STDMETHODCALLTYPE Release() override{LONG n=InterlockedDecrement(&refs);if(!n)delete this;return static_cast<ULONG>(n);}
+    HRESULT STDMETHODCALLTYPE SetKeyState(DWORD) override{return S_OK;}
+    HRESULT STDMETHODCALLTYPE SetParameters(LPCWSTR) override{return S_OK;}
+    HRESULT STDMETHODCALLTYPE SetPosition(POINT) override{return S_OK;}
+    HRESULT STDMETHODCALLTYPE SetShowWindow(int) override{return S_OK;}
+    HRESULT STDMETHODCALLTYPE SetNoShowUI(BOOL b) override{noUI=b!=FALSE;return S_OK;}
+    HRESULT STDMETHODCALLTYPE SetDirectory(LPCWSTR) override{return S_OK;}
+    HRESULT STDMETHODCALLTYPE SetSelection(IShellItemArray* p) override{items=p;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetSelection(REFIID i,void** p) override{if(!p)return E_POINTER;*p=nullptr;return items?items->QueryInterface(i,p):E_FAIL;}
+    HRESULT STDMETHODCALLTYPE Execute() override{
+        if(!items)return E_FAIL;if(noUI)return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        try{DWORD n=0;HRESULT hr=items->GetCount(&n);if(FAILED(hr))return hr;
+            ShellJob j{mode,{}};
+            for(DWORD k=0;k<n;++k){ComPtr<IShellItem> item;PWSTR s=nullptr;
+                if(SUCCEEDED(items->GetItemAt(k,&item))&&SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&s))){
+                    j.paths.emplace_back(s);CoTaskMemFree(s);
+                }}
+            if(j.paths.empty())return E_INVALIDARG;
+            shellJobs.push_back(std::move(j));return S_OK;
+        }catch(...){return E_OUTOFMEMORY;}
+    }
+};
+class Factory final:public IClassFactory {
+    LONG refs=1;Mode mode;
+public:
+    explicit Factory(Mode m):mode(m){}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID i,void** p) override{
+        if(!p)return E_POINTER;*p=nullptr;if(i!=IID_IUnknown&&i!=IID_IClassFactory)return E_NOINTERFACE;*p=static_cast<IClassFactory*>(this);AddRef();return S_OK;}
+    ULONG STDMETHODCALLTYPE AddRef() override{return static_cast<ULONG>(InterlockedIncrement(&refs));}
+    ULONG STDMETHODCALLTYPE Release() override{LONG n=InterlockedDecrement(&refs);if(!n)delete this;return static_cast<ULONG>(n);}
+    HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* outer,REFIID i,void** p) override{
+        if(!p)return E_POINTER;*p=nullptr;if(outer)return CLASS_E_NOAGGREGATION;
+        auto* v=new(std::nothrow) Verb(mode);if(!v)return E_OUTOFMEMORY;HRESULT hr=v->QueryInterface(i,p);v->Release();return hr;
+    }
+    HRESULT STDMETHODCALLTYPE LockServer(BOOL b) override{if(b)InterlockedIncrement(&serverLocks);else InterlockedDecrement(&serverLocks);return S_OK;}
+};
+static int comServer(){
+    DWORD cookies[3]{};HRESULT hr=S_OK;int registered=0;
+    for(int i=0;i<3;++i){auto* f=new(std::nothrow) Factory(static_cast<Mode>(i));if(!f){hr=E_OUTOFMEMORY;break;}
+        hr=CoRegisterClassObject(clsids[i],f,CLSCTX_LOCAL_SERVER,REGCLS_MULTIPLEUSE|REGCLS_SUSPENDED,&cookies[i]);f->Release();if(FAILED(hr))break;++registered;}
+    if(SUCCEEDED(hr))hr=CoResumeClassObjects();
+    if(SUCCEEDED(hr)){
+        ULONGLONG idle=GetTickCount64();
+        for(;;){
+            pump();
+            if(!shellJobs.empty()){
+                auto job=std::move(shellJobs.front());shellJobs.pop_front();
+                try{runBatch(std::move(job.paths),job.mode);}catch(const std::exception&){showError(L"无法完成文件操作",L"文件操作已停止。");}
+                idle=GetTickCount64();continue;
+            }
+            if(shellObjects>0||serverLocks>0)idle=GetTickCount64();
+            if(GetTickCount64()-idle>5000){CoSuspendClassObjects();pump();if(shellObjects==0&&serverLocks<=0&&shellJobs.empty())break;CoResumeClassObjects();idle=GetTickCount64();}
+            MsgWaitForMultipleObjects(0,nullptr,FALSE,200,QS_ALLINPUT);
         }
-        job.items.push_back({child, job.parent / child.filename()});
     }
-    if (ec) {
-        showError(L"无法读取文件夹", job.source.wstring() + L"\n" + errorText(ec.value()));
-        return false;
-    }
-    return true;
+    for(int i=0;i<registered;++i)CoRevokeClassObject(cookies[i]);return FAILED(hr)?1:0;
 }
-static void evaluate(Job& job, Mode mode) {
-    for (const auto& item : job.items) {
-        fs::path destination = item.actual.empty() ? item.target : item.actual;
-        // For a move, the final filesystem state is authoritative. Shell may
-        // report a non-S_OK success code or skip a per-item callback after a
-        // same-volume rename; requiring status == S_OK gives false failures.
-        bool ok = item.queued && pathExists(destination);
-        if (mode == Mode::AutoDel) {
-            ok = ok && !pathExists(item.source);
-        } else {
-            ok = ok && item.reported && SUCCEEDED(item.status) && pathExists(item.source);
-        }
-        if (ok) ++job.success;
-        else ++job.failed;
-    }
+static bool readList(const fs::path& path,std::vector<fs::path>& paths){
+    std::ifstream f(path,std::ios::binary);if(!f)return false;std::string line;bool first=true;
+    while(std::getline(f,line)){if(first&&line.rfind("\xef\xbb\xbf",0)==0)line.erase(0,3);first=false;
+        if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.empty())continue;
+        if(line.find('\0')!=std::string::npos||line.size()>131072)return false;
+        int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,line.data(),static_cast<int>(line.size()),nullptr,0);if(!n)return false;
+        std::wstring w(static_cast<size_t>(n),L'\0');MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,line.data(),static_cast<int>(line.size()),w.data(),n);
+        if(w.size()>=2&&w.front()==L'"'&&w.back()==L'"')w=w.substr(1,w.size()-2);paths.emplace_back(w);
+    }return f.eof();
 }
-static bool perform(Job& job, Mode mode) {
-    ComPtr<IFileOperation> shell;
-    HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER,
-                                  IID_PPV_ARGS(shell.GetAddressOf()));
-    if (FAILED(hr)) {
-        showError(L"无法启动文件操作", errorText(static_cast<DWORD>(hr)));
-        return false;
+static int cli(int argc,LPWSTR* argv){
+    std::wstring command=argv[1];Mode m;
+    if(command==L"--autodel"||command==L"--batch-autodel")m=Mode::AutoDel;
+    else if(command==L"--copy"||command==L"--batch-copy")m=Mode::Copy;
+    else if(command==L"--takeout"||command==L"--batch-takeout")m=Mode::TakeOut;else return 2;
+    Options o;std::vector<fs::path> paths;
+    for(int i=2;i<argc;++i){std::wstring arg=argv[i];
+        if(arg.rfind(L"--list=",0)==0){if(!readList(arg.substr(7),paths))return 2;}
+        else if(arg.rfind(L"--report=",0)==0)o.report=arg.substr(9);
+        else if(arg==L"--dedup"){o.dedup=true;o.configured=true;}
+        else if(arg==L"--merge"){o.merge=true;o.configured=true;}
+        else if(arg.rfind(L"--name=",0)==0){auto v=arg.substr(7);if(v==L"original")o.naming=0;else if(v==L"shallow")o.naming=1;else if(v==L"path")o.naming=2;else return 2;o.configured=true;}
+        else if(arg.rfind(L"--pattern=",0)==0){o.pattern=arg.substr(10);o.configured=true;}
+        else if(arg.rfind(L"--separator=",0)==0){o.sep=arg.substr(12);o.configured=true;}
+        else if(arg.rfind(L"--conflict=",0)==0){auto v=arg.substr(11);if(v==L"replace")o.fileRule=0;else if(v==L"rename")o.fileRule=1;else if(v==L"dedup")o.fileRule=2;else if(v==L"skip")o.fileRule=3;else return 2;}
+        else if(arg.rfind(L"--folder-conflict=",0)==0){auto v=arg.substr(18);if(v==L"merge")o.dirRule=0;else if(v==L"rename")o.dirRule=1;else if(v==L"skip")o.dirRule=2;else return 2;}
+        else if(arg.rfind(L"--",0)==0)return 2;else paths.emplace_back(arg);
     }
-    // Use the native Vista+ operations progress dialog when available.
-    // Shell retains control of whether it needs to display the window.
-    ComPtr<IOperationsProgressDialog> progress;
-    if (SUCCEEDED(CoCreateInstance(CLSID_ProgressDialog, nullptr, CLSCTX_INPROC_SERVER,
-                                   IID_PPV_ARGS(progress.GetAddressOf())))) {
-        shell->SetProgressDialog(progress.Get());
-    }
-    auto* sink = new Sink(job.items);
-    DWORD cookie = 0;
-    hr = shell->Advise(sink, &cookie);
-    if (FAILED(hr)) {
-        sink->Release();
-        showError(L"无法监视文件操作", errorText(static_cast<DWORD>(hr)));
-        return false;
-    }
-    ComPtr<IShellItem> target;
-    hr = SHCreateItemFromParsingName(job.parent.c_str(), nullptr,
-                                     IID_PPV_ARGS(target.GetAddressOf()));
-    if (FAILED(hr)) {
-        shell->Unadvise(cookie);
-        sink->Release();
-        showError(L"无法访问目标目录", job.parent.wstring());
-        return false;
-    }
-    for (auto& item : job.items) {
-        ComPtr<IShellItem> source;
-        hr = SHCreateItemFromParsingName(item.source.c_str(), nullptr,
-                                         IID_PPV_ARGS(source.GetAddressOf()));
-        if (SUCCEEDED(hr)) {
-            hr = mode == Mode::AutoDel
-                ? shell->MoveItem(source.Get(), target.Get(), nullptr, nullptr)
-                : shell->CopyItem(source.Get(), target.Get(), nullptr, nullptr);
-        }
-        item.queued = SUCCEEDED(hr);
-    }
-    BOOL aborted = FALSE;
-    if (std::any_of(job.items.begin(), job.items.end(),
-                    [](const Item& i) { return i.queued; })) {
-        hr = shell->PerformOperations();
-        shell->GetAnyOperationsAborted(&aborted);
-        if (FAILED(hr) || aborted) job.cancelled = true;
-    }
-    shell->Unadvise(cookie);
-    sink->Release();
-    evaluate(job, mode);
-    if (mode == Mode::AutoDel && !job.cancelled) {
-        if (!RemoveDirectoryW(job.source.c_str()) && GetLastError() != ERROR_DIR_NOT_EMPTY)
-            ++job.failed;
-        if (pathExists(job.source) && job.failed == 0) ++job.failed;
-    }
-    return !job.cancelled && job.failed == 0;
-}
-static void summary(const Job& job, Mode mode) {
-    std::wstring name = mode == Mode::AutoDel ? L"部分文件未移动" : L"部分文件未复制";
-    std::wstring message = L"SUCCESS=" + std::to_wstring(job.success) +
-                           L"\nFAILED=" + std::to_wstring(job.failed) + L"\n\n";
-    bool preserved = true;
-    for (const auto& i : job.items)
-        if ((!i.reported || FAILED(i.status)) && !pathExists(i.source)) preserved = false;
-    message += preserved ? L"失败的文件仍在原文件夹。" : L"请检查原文件夹及目标文件夹。";
-    message += L"\n\n" + job.source.wstring();
-    const TASKDIALOG_BUTTON buttons[] = {
-        {101, L"打开文件夹"}, {102, L"关闭"}
-    };
-    if (dialog(name, message, buttons, 2, 102) == 101) {
-        fs::path folder = pathExists(job.source) ? job.source : job.parent;
-        ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    }
-}
-static int runFolder(const std::wstring& raw, Mode mode) {
-    fs::path source = normalize(raw);
-    if (!isFolder(source)) {
-        showError(L"找不到文件夹", raw);
-        return 1;
-    }
-    if (source == source.root_path() || source.parent_path().empty() || isLink(source)) {
-        showError(L"无法处理文件夹", source.wstring());
-        return 1;
-    }
-    Job job;
-    job.source = source;
-    job.parent = source.parent_path();
-    if (!enumerate(job)) return 1;
-    bool success = perform(job, mode);
-    if (!success && (job.failed || job.cancelled)) summary(job, mode);
-    return success ? 0 : 1;
+    if(!templateValid(o.pattern)||!separatorValid(o.sep))return 2;return runBatch(std::move(paths),m,o);
 }
 
 static bool openConsole() {
@@ -487,7 +371,7 @@ static std::wstring input() {
 static void prompt() { output(L">", 14); }
 static void settings() {
     for (;;) {
-        output(L"\nPackOut v2.0.2\n\n设置\n\n", 10);
+        output(L"\nPackOut v2.1.0\n\n设置\n\n", 10);
         output(L"1=安装右键菜单（所有用户）\n2=卸载右键菜单（所有用户）\n0=返回\n\n");
         prompt();
         std::wstring c = input();
@@ -503,59 +387,43 @@ static void settings() {
 static int interactive(bool forceNewConsole = false) {
     if (forceNewConsole) AllocConsole(); // dedicated window for automation/CLI
     if (!openConsole()) return 1;
-    SetConsoleTitleW(L"PackOut 2.0.2");
-    output(L"\nPackOut v2.0.2\nby IQ Online Studio, github.com/iqonli\n\n", 10);
+    SetConsoleTitleW(L"PackOut 2.1.0");
+    output(L"\nPackOut v2.1.0\nby IQ Online Studio, github.com/iqonli\n\n", 10);
     output(L"拆散指定文件夹，将内容移至上一级目录。\n\n");
     for (;;) {
         output(L"1=AutoDel   移动内容，删除空文件夹\n"
                L"2=Copy    复制内容，保留源文件夹\n"
-               L"3=设置\n0=退出\n\n");
+               L"3=TakeOut 递归提取所有文件\n4=设置\n0=退出\n\n");
         prompt();
         std::wstring c = input();
         if (c == L"0" || c.empty()) return 0;
-        if (c == L"3") { settings(); continue; }
-        if (c != L"1" && c != L"2") continue;
-        output(c == L"1" ? L"\nMODE=AutoDel\n" : L"\nMODE=Copy\n", 10);
+        if (c == L"4") { settings(); continue; }
+        if (c != L"1" && c != L"2" && c != L"3") continue;
+        Mode m=c==L"1"?Mode::AutoDel:c==L"2"?Mode::Copy:Mode::TakeOut;
+        output(std::wstring(L"\nMODE=")+modeName(m)+L"\n");
         output(L"输入文件夹路径，也可以拖入文件夹：\n\n");
         prompt();
         std::wstring path = input();
-        return path.empty() ? 0 : runFolder(path, c == L"1" ? Mode::AutoDel : Mode::Copy);
+        return path.empty() ? 0 : runFolder(path,m);
     }
 }
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (FAILED(init)) {
-        showError(L"无法初始化 Windows Shell", errorText(static_cast<DWORD>(init)));
-        return 1;
-    }
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    int code = 0;
-    if (!argv || argc <= 1) code = interactive();
-    else if (argc == 2 && std::wstring(argv[1]) == L"--console")
-        code = interactive(true);
-    else if (argc == 3 && std::wstring(argv[1]) == L"--autodel")
-        code = runFolder(argv[2], Mode::AutoDel);
-    else if (argc == 3 && std::wstring(argv[1]) == L"--copy")
-        code = runFolder(argv[2], Mode::Copy);
-    else if (argc == 2 && (std::wstring(argv[1]) == L"--install" ||
-                            std::wstring(argv[1]) == L"--uninstall")) {
-        DWORD error = requestMenuChange(std::wstring(argv[1]) == L"--install");
-        if (error != ERROR_SUCCESS) showError(L"无法修改右键菜单", errorText(error));
-        code = error == ERROR_SUCCESS ? 0 : 1;
-    } else if (argc == 2 && (std::wstring(argv[1]) == L"--install-elevated" ||
-                            std::wstring(argv[1]) == L"--uninstall-elevated")) {
-        code = static_cast<int>(isElevated()
-            ? updateMachineMenu(std::wstring(argv[1]) == L"--install-elevated")
-            : ERROR_ELEVATION_REQUIRED);
-    } else {
-        if (openConsole()) output(L"PackOut v2.0.2\n"
-            L"  PackOut2.exe --autodel \"C:\\folder\"\n"
-            L"  PackOut2.exe --copy \"C:\\folder\"\n"
-            L"  PackOut2.exe --install\n  PackOut2.exe --uninstall\n");
-        code = 2;
-    }
-    if (argv) LocalFree(argv);
-    CoUninitialize();
-    return code;
+
+int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
+    SetProcessDPIAware();HRESULT init=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
+    if(FAILED(init)){showError(L"无法初始化 Windows Shell",errorText(static_cast<DWORD>(init)));return 1;}
+    initControls();int argc=0;LPWSTR* argv=CommandLineToArgvW(GetCommandLineW(),&argc);int code=0;
+    try{
+        if(!argv||argc<=1)code=interactive();
+        else{std::wstring c=argv[1];
+            if(c==L"--com"||_wcsicmp(c.c_str(),L"-Embedding")==0||_wcsicmp(c.c_str(),L"/Embedding")==0)code=comServer();
+            else if(c==L"--console")code=interactive(true);
+            else if(c==L"--install"||c==L"--uninstall"){
+                bool install=c==L"--install";DWORD e=requestMenuChange(install);
+                if(e)MessageBoxW(nullptr,((install?std::wstring(L"无法安装右键菜单"):std::wstring(L"无法卸载右键菜单"))+L"\r\n\r\n错误 "+std::to_wstring(e)+L"\r\n"+errorText(e)).c_str(),L"PackOut",MB_OK|MB_ICONERROR);
+                code=e?1:0;
+            }else if(c==L"--install-elevated"||c==L"--uninstall-elevated")code=static_cast<int>(isElevated()?updateMachineMenu(c==L"--install-elevated"):ERROR_ELEVATION_REQUIRED);
+            else code=cli(argc,argv);
+        }
+    }catch(const std::exception&){showError(L"无法完成文件操作",L"文件操作已停止。");code=1;}
+    if(argv)LocalFree(argv);CoUninitialize();return code;
 }

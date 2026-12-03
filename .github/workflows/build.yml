@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - 'PackOut2.cpp'
+      - 'PackOutEngine.h'
+      - 'third_party/**'
       - '.github/workflows/build.yml'
   workflow_dispatch:
 

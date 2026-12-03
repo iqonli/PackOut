@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - 'PackOut2.cpp'
+      - 'PackOutEngine.h'
+      - 'third_party/**'
       - 'tests/windows-real-test.ps1'
       - '.github/workflows/windows-real-test.yml'
   workflow_dispatch:
@@ -31,13 +33,13 @@ jobs:
           PackOut2.cpp /Fe:PackOut2-test.exe
           /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
 
-      - name: Exercise real Windows Shell operations and capture desktop
+      - name: Exercise actual file operations and COM registration
         shell: pwsh
         timeout-minutes: 12
         run: |
           ./tests/windows-real-test.ps1 -Exe ./PackOut2-test.exe -Output ./test-output
 
-      - name: Upload screenshots, report and logs
+      - name: Upload report and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:

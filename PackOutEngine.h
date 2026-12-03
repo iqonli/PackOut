@@ -1,0 +1,540 @@
+// PackOut 2.1.0 file engine and native UI.
+#include <deque>
+#include <tuple>
+#include <richedit.h>
+#include <map>
+#include <set>
+#include <memory>
+#include <fstream>
+#include <sstream>
+#include <iomanip>
+#include <cstring>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <cstddef>
+#define XXH_INLINE_ALL
+#include "third_party/xxhash.h"
+#pragma comment(lib,"shlwapi.lib")
+#pragma comment(lib,"gdi32.lib")
+using U64 = unsigned long long;
+static const wchar_t* modeName(Mode m) { return m==Mode::AutoDel?L"AutoDel":m==Mode::Copy?L"Copy":L"TakeOut"; }
+static std::wstring longPath(const fs::path& p) {
+    auto s=p.wstring();
+    if(s.rfind(L"\\\\?\\",0)==0) return s;
+    if(s.rfind(L"\\\\",0)==0) return L"\\\\?\\UNC\\"+s.substr(2);
+    return L"\\\\?\\"+s;
+}
+static DWORD attr(const fs::path& p) { return GetFileAttributesW(longPath(p).c_str()); }
+static bool filePresent(const fs::path& p) { return attr(p)!=INVALID_FILE_ATTRIBUTES; }
+static bool safeParents(const fs::path& p) {
+    for(auto q=p.parent_path();!q.empty();q=q.parent_path()){
+        DWORD a=attr(q);if(a==INVALID_FILE_ATTRIBUTES||!(a&FILE_ATTRIBUTE_DIRECTORY)||(a&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+        if(q==q.root_path())break;
+    }return true;
+}
+static bool missing(DWORD e) { return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND; }
+static bool beneath(const fs::path& p,const fs::path& q) {
+    auto a=normalizedKey(p),b=normalizedKey(q);
+    return a==b || (a.size()>b.size()&&a.compare(0,b.size(),b)==0&&a[b.size()]==L'\\');
+}
+static std::wstring bytes(U64 n) {
+    static const wchar_t* units[]={L"B",L"KiB",L"MiB",L"GiB",L"TiB",L"PiB"};
+    double v=static_cast<double>(n); unsigned u=0;
+    while(v>=1024&&u<5){v/=1024;++u;}
+    std::wostringstream s; s<<std::fixed<<std::setprecision(u?2:0)<<v<<L" "<<units[u];return s.str();
+}
+static std::wstring stamp(FILETIME t) {
+    FILETIME l{}; SYSTEMTIME s{}; if(!FileTimeToLocalFileTime(&t,&l)||!FileTimeToSystemTime(&l,&s))return L"";
+    wchar_t b[64]; swprintf_s(b,L"%u/%u/%u %02u:%02u:%02u",s.wYear,s.wMonth,s.wDay,s.wHour,s.wMinute,s.wSecond);return b;
+}
+static HFONT uiFont() {
+    static HFONT f=[](){NONCLIENTMETRICSW n{};n.cbSize=sizeof(n);
+        return SystemParametersInfoW(SPI_GETNONCLIENTMETRICS,sizeof(n),&n,0)?CreateFontIndirectW(&n.lfMessageFont):static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));}();
+    return f;
+}
+static HWND control(HWND p,const wchar_t* cls,const std::wstring& s,DWORD style,int x,int y,int w,int h,int id=0,DWORD ex=0) {
+    HWND c=CreateWindowExW(ex,cls,s.c_str(),WS_CHILD|WS_VISIBLE|style,x,y,w,h,p,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
+    if(c) SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(uiFont()),TRUE);
+    return c;
+}
+static std::wstring getText(HWND w) {int n=GetWindowTextLengthW(w);std::wstring s(static_cast<size_t>(n)+1,L'\0');GetWindowTextW(w,s.data(),n+1);s.resize(n);return s;}
+static void pump() {MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}}
+static HMODULE controlsModule() {
+    static HMODULE m=LoadLibraryW(L"comctl32.dll");
+    return m;
+}
+static void initControls() {
+    using Fn=BOOL(WINAPI*)(const INITCOMMONCONTROLSEX*);
+    auto f=reinterpret_cast<Fn>(GetProcAddress(controlsModule(),"InitCommonControlsEx"));
+    INITCOMMONCONTROLSEX c{sizeof(c),ICC_PROGRESS_CLASS|ICC_STANDARD_CLASSES};if(f)f(&c);
+}
+static int links(HWND parent,const wchar_t* title,const std::wstring& main,const std::wstring& detail,
+                 const std::vector<std::wstring>& choices,const wchar_t* check=nullptr,bool* checked=nullptr) {
+    std::vector<TASKDIALOG_BUTTON> b;for(size_t i=0;i<choices.size();++i)b.push_back({100+static_cast<int>(i),choices[i].c_str()});
+    TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=parent;c.pszWindowTitle=title;c.pszMainInstruction=main.c_str();
+    c.pszContent=detail.empty()?nullptr:detail.c_str();c.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
+    if(check){c.pszVerificationText=check;if(checked&&*checked)c.dwFlags|=TDF_VERIFICATION_FLAG_CHECKED;}
+    c.pButtons=b.data();c.cButtons=static_cast<UINT>(b.size());c.nDefaultButton=100;c.cxWidth=370;
+    using Fn=HRESULT(WINAPI*)(const TASKDIALOGCONFIG*,int*,int*,BOOL*);
+    auto mod=controlsModule();auto f=mod?reinterpret_cast<Fn>(GetProcAddress(mod,"TaskDialogIndirect")):nullptr;
+    if(!f&&mod){using V=HRESULT(CALLBACK*)(DLLVERSIONINFO*);auto v=reinterpret_cast<V>(GetProcAddress(mod,"DllGetVersion"));DLLVERSIONINFO i{};i.cbSize=sizeof(i);if(v&&SUCCEEDED(v(&i))&&(i.dwMajorVersion>6||(i.dwMajorVersion==6&&i.dwMinorVersion>=10)))f=reinterpret_cast<Fn>(GetProcAddress(mod,MAKEINTRESOURCEA(345)));}
+    int result=IDCANCEL;BOOL v=FALSE;
+    if(!f||FAILED(f(&c,&result,nullptr,&v))) {
+        MessageBoxW(parent,L"无法打开操作选项。",L"PackOut",MB_OK|MB_ICONERROR);return -1;
+    }
+    if(checked)*checked=v!=FALSE;
+    return result>=100&&result<100+static_cast<int>(choices.size())?result-100:-1;
+}
+static bool validPart(const std::wstring& s) {
+    if(s.empty()||s==L"."||s==L".."||s.back()==L' '||s.back()==L'.')return false;
+    for(wchar_t c:s)if(c<32||wcschr(L"<>:\"/\\|?*",c))return false;
+    auto n=s.substr(0,s.find(L'.'));for(auto& c:n)c=static_cast<wchar_t>(towupper(c));
+    if(n==L"CON"||n==L"PRN"||n==L"AUX"||n==L"NUL"||n==L"CONIN$"||n==L"CONOUT$")return false;
+    if(n.size()==4&&(n.substr(0,3)==L"COM"||n.substr(0,3)==L"LPT")&&wcschr(L"123456789¹²³",n[3]))return false;
+    return true;
+}
+static bool separatorValid(const std::wstring& s) {
+    for(wchar_t c:s)if(c<32||wcschr(L"<>:\"/\\|?*",c))return false;return true;
+}
+static std::wstring renderName(const std::wstring& pattern,const std::wstring& base,U64 n,bool* index=nullptr) {
+    std::wstring out;bool has=false;
+    for(size_t i=0;i<pattern.size();) {
+        if(pattern.compare(i,10,L"%filename%")==0){out+=base;i+=10;continue;}
+        if(pattern.compare(i,6,L"%index")==0) {
+            size_t j=i+6;while(j<pattern.size()&&pattern[j]==L'0')++j;
+            if(j<pattern.size()&&pattern[j]==L'%') {
+                auto num=std::to_wstring(n);size_t width=j-i-6;
+                if(width>num.size())out.append(width-num.size(),L'0');
+                out+=num;i=j+1;has=true;continue;
+            }
+        }
+        out+=pattern[i++];
+    }
+    if(index)*index=has;return out;
+}
+static bool templateValid(const std::wstring& t) {
+    bool has=false;auto a=renderName(t,L"Music",1,&has);
+    return has&&validPart(a)&&validPart(renderName(t,L"Music",2))&&a!=renderName(t,L"Music",2);
+}
+struct InputDialog {
+    HWND wnd{},edit{},preview{},ok{}; bool pattern=false;int result=-1;std::wstring value;
+    void update() {
+        value=getText(edit);std::wstring p;
+        if(pattern){p=L"Music.flac";for(U64 n:{1ULL,2ULL,34ULL,567ULL})p+=L"\r\n"+renderName(value,L"Music",n)+L".flac";}
+        else p=L"Music/Album/01.flac\r\n→ Music"+value+L"Album"+value+L"01.flac\r\n\r\nPictures/tag/01.png\r\n→ Pictures"+value+L"tag"+value+L"01.png";
+        SetWindowTextW(preview,p.c_str());EnableWindow(ok,pattern?templateValid(value):separatorValid(value));
+    }
+    static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+        auto* d=reinterpret_cast<InputDialog*>(GetWindowLongPtrW(w,GWLP_USERDATA));
+        if(msg==WM_NCCREATE){d=static_cast<InputDialog*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(d));d->wnd=w;}
+        if(!d)return DefWindowProcW(w,msg,wp,lp);
+        if(msg==WM_CREATE){
+            control(w,L"STATIC",d->pattern?L"设置重命名内容":L"设置路径分隔符",0,16,14,490,24);
+            d->edit=control(w,L"EDIT",d->value,WS_TABSTOP|ES_AUTOHSCROLL,16,42,490,26,10,WS_EX_CLIENTEDGE);
+            SendMessageW(d->edit,EM_LIMITTEXT,512,0);
+            int y=82;
+            if(d->pattern){control(w,L"STATIC",L"%filename%    文件名（不含扩展名）\r\n%index%       1 2 34 567\r\n%index00%     01 02 34 567\r\n%index000%    001 002 034 567",0,16,y,490,92);y+=100;}
+            control(w,L"STATIC",L"预览",0,16,y,490,22);
+            d->preview=control(w,L"STATIC",L"",SS_LEFT,16,y+25,490,112);
+            control(w,L"BUTTON",L"上一步",WS_TABSTOP,248,y+150,80,28,11);
+            d->ok=control(w,L"BUTTON",L"确定",WS_TABSTOP|BS_DEFPUSHBUTTON,336,y+150,80,28,IDOK);
+            control(w,L"BUTTON",L"取消",WS_TABSTOP,424,y+150,80,28,IDCANCEL);d->update();return 0;
+        }
+        if(msg==WM_COMMAND){if(LOWORD(wp)==10&&HIWORD(wp)==EN_CHANGE&&d->preview)d->update();
+            else if(LOWORD(wp)==IDOK&&IsWindowEnabled(d->ok)){d->result=1;DestroyWindow(w);}
+            else if(LOWORD(wp)==11){d->result=0;DestroyWindow(w);}
+            else if(LOWORD(wp)==IDCANCEL)DestroyWindow(w);return 0;}
+        if(msg==WM_CLOSE){DestroyWindow(w);return 0;}return DefWindowProcW(w,msg,wp,lp);
+    }
+    int run(bool p,std::wstring& v) {
+        pattern=p;value=v;WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.Input";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
+        RECT r{0,0,524,p?480:380};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
+        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,L"PackOut.Input",L"重命名",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
+        if(!wnd)return -1;SetForegroundWindow(wnd);SetFocus(edit);MSG m;
+        while(IsWindow(wnd)&&GetMessageW(&m,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&m)){TranslateMessage(&m);DispatchMessageW(&m);}
+        if(result==1)v=value;return result;
+    }
+};
+struct Options {
+    int naming=0,fileRule=-1,dirRule=-1;bool merge=false,dedup=false,configured=false;
+    std::wstring pattern=L"%filename% (%index%)",sep=L"_";fs::path report;
+};
+static constexpr wchar_t TAKE_SETTINGS[]=L"Software\\IQ Online Studio\\PackOut";
+static void loadTakeSettings(Options& o){
+    HKEY h=nullptr;if(RegOpenKeyExW(HKEY_CURRENT_USER,TAKE_SETTINGS,0,KEY_QUERY_VALUE,&h)!=ERROR_SUCCESS)return;
+    auto read=[&](const wchar_t* key,std::wstring& v){wchar_t b[513]{};DWORD type=0,n=sizeof(b);if(RegQueryValueExW(h,key,nullptr,&type,reinterpret_cast<BYTE*>(b),&n)==ERROR_SUCCESS&&type==REG_SZ){b[512]=0;v=b;}};
+    read(L"Pattern",o.pattern);read(L"Separator",o.sep);DWORD v=0,n=sizeof(v);if(RegQueryValueExW(h,L"Dedup",nullptr,nullptr,reinterpret_cast<BYTE*>(&v),&n)==ERROR_SUCCESS)o.dedup=v!=0;RegCloseKey(h);
+    if(!templateValid(o.pattern))o.pattern=L"%filename% (%index%)";if(!separatorValid(o.sep))o.sep=L"_";
+}
+static void saveTakeSettings(const Options& o){
+    HKEY h=nullptr;if(RegCreateKeyExW(HKEY_CURRENT_USER,TAKE_SETTINGS,0,nullptr,0,KEY_SET_VALUE,nullptr,&h,nullptr)!=ERROR_SUCCESS)return;
+    writeReg(h,L"Pattern",o.pattern);writeReg(h,L"Separator",o.sep);DWORD v=o.dedup?1:0;RegSetValueExW(h,L"Dedup",0,REG_DWORD,reinterpret_cast<const BYTE*>(&v),sizeof(v));RegCloseKey(h);
+}
+static bool takeOptions(Options& o,size_t count) {
+    if(o.configured)return true;
+    loadTakeSettings(o);
+    if(count>1){int a=links(nullptr,L"PackOut - TakeOut",L"已选择 "+std::to_wstring(count)+L" 个文件夹",L"",{L"为每个文件夹分别处理",L"将所有文件夹合并Take"});if(a<0)return false;o.merge=a==1;}
+    for(;;){
+        int a=links(nullptr,L"PackOut - TakeOut",L"重命名每个文件到",L"",{L"原文件名，有同名文件时重命名",L"原文件名，有较深层同名文件时重命名到“相对路径/文件名”",L"相对路径/文件名"},L"若文件完全相同，仅保留第一个，其他跳过",&o.dedup);
+        if(a<0)return false;o.naming=a;InputDialog d;int r=d.run(a==0,a==0?o.pattern:o.sep);if(r==1){saveTakeSettings(o);return true;}if(r<0)return false;
+    }
+}
+struct Progress {
+    HWND wnd{},modeLabel{},current{},percent{},bar{},amount{},successLabel{},failureLabel{},summaryLabel{},duplicateLabel{},warningLabel{},reportBox{};
+    Mode mode;U64 total=0,done=0,active=0,success=0,failed=0,duplicate=0,skipped=0,warnings=0;bool cancel=false,finished=false,scanning=true;
+    std::wstring log;std::vector<fs::path> destinations;ULONGLONG lastUpdate=0;
+    explicit Progress(Mode m):mode(m){}
+    void clipboard() {
+        if(!OpenClipboard(wnd))return;EmptyClipboard();
+        auto s=getText(summaryLabel)+L"\r\n"+getText(successLabel)+L" "+getText(failureLabel)+L"\r\n"+getText(duplicateLabel)+L" "+getText(warningLabel)+L"\r\n"+log;
+        HGLOBAL h=GlobalAlloc(GMEM_MOVEABLE,(s.size()+1)*sizeof(wchar_t));
+        if(h){void* p=GlobalLock(h);if(p){memcpy(p,s.c_str(),(s.size()+1)*sizeof(wchar_t));GlobalUnlock(h);if(!SetClipboardData(CF_UNICODETEXT,h))GlobalFree(h);}else GlobalFree(h);}CloseClipboard();
+    }
+    static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+        auto* d=reinterpret_cast<Progress*>(GetWindowLongPtrW(w,GWLP_USERDATA));
+        if(msg==WM_NCCREATE){d=static_cast<Progress*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(d));d->wnd=w;}
+        if(!d)return DefWindowProcW(w,msg,wp,lp);
+        if(msg==WM_CLOSE){if(d->finished)DestroyWindow(w);else{d->cancel=true;SetWindowTextW(d->current,L"正在取消…");}return 0;}
+        if(msg==WM_CTLCOLORSTATIC){HWND child=reinterpret_cast<HWND>(lp);HDC dc=reinterpret_cast<HDC>(wp);
+            if(child==d->successLabel)SetTextColor(dc,RGB(0,128,0));else if(child==d->failureLabel)SetTextColor(dc,RGB(192,0,0));else if(child==d->warningLabel)SetTextColor(dc,RGB(230,126,0));
+            SetBkMode(dc,TRANSPARENT);return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));}
+        if(msg==WM_COMMAND&&d->finished){switch(LOWORD(wp)){
+            case 201:d->clipboard();return 0;
+            case 202:for(const auto& p:d->destinations)ShellExecuteW(w,L"open",p.c_str(),nullptr,nullptr,SW_SHOWNORMAL);return 0;
+            case IDCLOSE:DestroyWindow(w);return 0;
+        }}return DefWindowProcW(w,msg,wp,lp);
+    }
+    bool create() {
+        WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.Progress";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
+        wnd=CreateWindowExW(0,c.lpszClassName,L"PackOut",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,640,265,nullptr,nullptr,c.hInstance,this);
+        if(!wnd)return false;
+        modeLabel=control(wnd,L"STATIC",std::wstring(L"MODE=")+modeName(mode),0,16,15,600,24);
+        current=control(wnd,L"STATIC",L"正在扫描…",SS_PATHELLIPSIS,16,48,600,24);
+        percent=control(wnd,L"STATIC",L"",0,16,80,600,22);
+        bar=control(wnd,PROGRESS_CLASSW,L"",PBS_MARQUEE,16,105,590,24);
+        if(bar)SendMessageW(bar,PBM_SETMARQUEE,TRUE,35);
+        amount=control(wnd,L"STATIC",L"",0,16,140,590,22);
+        successLabel=control(wnd,L"STATIC",L"SUCCESS=0",0,16,175,190,24);
+        failureLabel=control(wnd,L"STATIC",L"FAILED=0",0,215,175,190,24);
+        SetForegroundWindow(wnd);return true;
+    }
+    void update(const fs::path* p=nullptr,bool force=false) {
+        pump();if(!wnd||cancel)return;
+        auto tick=GetTickCount64();if(!force&&tick-lastUpdate<50)return;lastUpdate=tick;
+        if(p)SetWindowTextW(current,(L"处理"+p->wstring()).c_str());
+        if(!scanning){
+            double f=total?std::min(1.0,static_cast<double>(done+active)/static_cast<double>(total)):0;
+            std::wostringstream s;s<<L"已完成 "<<std::fixed<<std::setprecision(1)<<100*f<<L"%";
+            SetWindowTextW(percent,s.str().c_str());SendMessageW(bar,PBM_SETPOS,static_cast<WPARAM>(10000*f),0);
+            SetWindowTextW(amount,(bytes(done+active)+L"/"+bytes(total)).c_str());
+        }
+        SetWindowTextW(successLabel,(L"SUCCESS="+std::to_wstring(success)).c_str());SetWindowTextW(failureLabel,(L"FAILED="+std::to_wstring(failed)).c_str());
+    }
+    void start(){scanning=false;SendMessageW(bar,PBM_SETMARQUEE,FALSE,0);SetWindowLongPtrW(bar,GWL_STYLE,GetWindowLongPtrW(bar,GWL_STYLE)&~PBS_MARQUEE);SendMessageW(bar,PBM_SETRANGE32,0,10000);update(nullptr,true);}
+    void err(const fs::path& p,const std::wstring& s){++failed;log+=L"FAILED "+p.wstring()+L"\r\n"+s+L"\r\n\r\n";}
+    void warn(const fs::path& p,const std::wstring& s){++warnings;log+=L"WARNING "+p.wstring()+L"\r\n"+s+L"\r\n\r\n";}
+    void skip(const fs::path& p){++skipped;log+=L"SKIPPED "+p.wstring()+L"\r\n";}
+    void finishFile(U64 n){active=0;done+=n;update(nullptr,true);}
+    void addDest(const fs::path& p){for(auto& q:destinations)if(normalizedKey(p)==normalizedKey(q))return;destinations.push_back(p);}
+    int finish(const fs::path& out) {
+        finished=true;active=0;if(cancel)log+=L"操作已被用户取消。\r\n";
+        if(!cancel){done=total;update(nullptr,true);if(!total){SetWindowTextW(percent,L"已完成 100.0%");SendMessageW(bar,PBM_SETPOS,10000,0);}}
+        auto counts=L"TOTAL="+std::to_wstring(success+failed+duplicate+skipped)+L"\r\nSUCCESS="+std::to_wstring(success)+L" FAILED="+std::to_wstring(failed)+L"\r\nDUPLICATE="+std::to_wstring(duplicate)+L" WARNING="+std::to_wstring(warnings)+L" SKIPPED="+std::to_wstring(skipped)+L"\r\n";
+        if(!out.empty()){
+            std::ofstream b(out,std::ios::binary|std::ios::trunc);auto s=counts+log;
+            int n=WideCharToMultiByte(CP_UTF8,0,s.data(),static_cast<int>(s.size()),nullptr,0,nullptr,nullptr);
+            std::string utf(static_cast<size_t>(n),'\0');if(n)WideCharToMultiByte(CP_UTF8,0,s.data(),static_cast<int>(s.size()),utf.data(),n,nullptr,nullptr);b.write(utf.data(),static_cast<std::streamsize>(utf.size()));
+            if(!b){DestroyWindow(wnd);return 1;}
+        }
+        if(!out.empty()||(!failed&&!warnings&&!skipped&&!cancel)){DestroyWindow(wnd);return cancel?2:failed?1:0;}
+        for(HWND c:{current,percent,bar,amount})ShowWindow(c,SW_HIDE);
+        SetWindowPos(wnd,nullptr,0,0,680,560,SWP_NOMOVE|SWP_NOZORDER);
+        summaryLabel=control(wnd,L"STATIC",L"TOTAL="+std::to_wstring(success+failed+duplicate+skipped),0,16,48,600,24);
+        MoveWindow(successLabel,16,80,180,24,TRUE);MoveWindow(failureLabel,210,80,180,24,TRUE);
+        SetWindowTextW(successLabel,(L"SUCCESS="+std::to_wstring(success)).c_str());SetWindowTextW(failureLabel,(L"FAILED="+std::to_wstring(failed)).c_str());
+        duplicateLabel=control(wnd,L"STATIC",L"DUPLICATE="+std::to_wstring(duplicate),0,16,112,180,24);
+        warningLabel=control(wnd,L"STATIC",L"WARNING="+std::to_wstring(warnings),0,210,112,180,24);
+        control(wnd,L"STATIC",L"SKIPPED="+std::to_wstring(skipped),0,405,112,200,24);
+        control(wnd,L"STATIC",L"详细信息",0,16,144,620,22);
+        static HMODULE rich=LoadLibraryW(L"Msftedit.dll");
+        reportBox=control(wnd,rich?L"RICHEDIT50W":L"EDIT",log,ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|WS_VSCROLL|WS_TABSTOP,16,170,630,280,0,WS_EX_CLIENTEDGE);
+        if(rich&&reportBox){
+            auto s=getText(reportBox);
+            for(const auto& status:std::vector<std::pair<std::wstring,COLORREF>>{{L"FAILED ",RGB(192,0,0)},{L"WARNING ",RGB(230,126,0)},{L"SUCCESS ",RGB(0,128,0)}}){
+                size_t pos=0;while((pos=s.find(status.first,pos))!=std::wstring::npos){
+                    CHARRANGE range{static_cast<LONG>(pos),static_cast<LONG>(pos+status.first.size()-1)};SendMessageW(reportBox,EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&range));
+                    CHARFORMAT2W fmt{};fmt.cbSize=sizeof(fmt);fmt.dwMask=CFM_COLOR;fmt.crTextColor=status.second;SendMessageW(reportBox,EM_SETCHARFORMAT,SCF_SELECTION,reinterpret_cast<LPARAM>(&fmt));pos+=status.first.size();
+                }
+            }
+            CHARRANGE range{0,0};SendMessageW(reportBox,EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&range));
+        }
+        control(wnd,L"BUTTON",L"复制报告",WS_TABSTOP,300,466,104,30,201);
+        auto open=control(wnd,L"BUTTON",L"打开文件夹",WS_TABSTOP,412,466,120,30,202);EnableWindow(open,!destinations.empty());
+        control(wnd,L"BUTTON",L"关闭",BS_DEFPUSHBUTTON|WS_TABSTOP,540,466,104,30,IDCLOSE);
+        MSG m;while(IsWindow(wnd)&&GetMessageW(&m,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&m)){TranslateMessage(&m);DispatchMessageW(&m);}
+        return cancel?2:failed?1:0;
+    }
+};
+struct Node {fs::path path;DWORD flags=0;U64 size=0,weight=0;FILETIME modified{};std::vector<Node> children;bool valid=true;bool dir()const{return (flags&FILE_ATTRIBUTE_DIRECTORY)!=0;}};
+static Node scan(const fs::path& p,Progress& g) {
+    Node n;n.path=p;WIN32_FILE_ATTRIBUTE_DATA a{};
+    if(!GetFileAttributesExW(longPath(p).c_str(),GetFileExInfoStandard,&a)){g.err(p,errorText(GetLastError()));n.valid=false;return n;}
+    n.flags=a.dwFileAttributes;n.modified=a.ftLastWriteTime;n.size=(static_cast<U64>(a.nFileSizeHigh)<<32)|a.nFileSizeLow;
+    if(n.flags&FILE_ATTRIBUTE_REPARSE_POINT){g.warn(p,L"跳过重解析点。");n.valid=false;return n;}
+    g.update(&p);if(g.cancel){n.valid=false;return n;}
+    if(!n.dir()){n.weight=n.size;return n;}
+    WIN32_FIND_DATAW d{};HANDLE h=FindFirstFileW((longPath(p)+L"\\*").c_str(),&d);
+    if(h==INVALID_HANDLE_VALUE){DWORD e=GetLastError();if(e!=ERROR_FILE_NOT_FOUND){g.err(p,errorText(e));n.valid=false;}return n;}
+    std::vector<std::pair<fs::path,bool>> names;
+    do{if(wcscmp(d.cFileName,L".")&&wcscmp(d.cFileName,L".."))names.push_back({p/d.cFileName,(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0});}while(FindNextFileW(h,&d));
+    DWORD e=GetLastError();FindClose(h);if(e!=ERROR_NO_MORE_FILES){g.err(p,errorText(e));n.valid=false;return n;}
+    std::stable_sort(names.begin(),names.end(),[](const auto& x,const auto& y){if(x.second!=y.second)return !x.second;auto a=x.first.filename().wstring(),b=y.first.filename().wstring();int c=StrCmpLogicalW(a.c_str(),b.c_str());return c?c<0:a<b;});
+    for(auto& x:names){if(g.cancel)break;auto c=scan(x.first,g);n.weight+=c.weight;n.children.push_back(std::move(c));}return n;
+}
+struct Handle {HANDLE h=INVALID_HANDLE_VALUE;explicit Handle(HANDLE x=INVALID_HANDLE_VALUE):h(x){}~Handle(){if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);}Handle(const Handle&)=delete;Handle& operator=(const Handle&)=delete;bool ok()const{return h!=INVALID_HANDLE_VALUE;}};
+static HANDLE openRead(const fs::path& p,DWORD access=GENERIC_READ) {return CreateFileW(longPath(p).c_str(),access,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);}
+static bool identity(HANDLE a,BY_HANDLE_FILE_INFORMATION& i) {return GetFileInformationByHandle(a,&i)&&!(i.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT));}
+static bool sameId(const BY_HANDLE_FILE_INFORMATION& a,const BY_HANDLE_FILE_INFORMATION& b) {return a.dwVolumeSerialNumber==b.dwVolumeSerialNumber&&a.nFileIndexHigh==b.nFileIndexHigh&&a.nFileIndexLow==b.nFileIndexLow;}
+static bool unchanged(const BY_HANDLE_FILE_INFORMATION& a,const BY_HANDLE_FILE_INFORMATION& b){return sameId(a,b)&&a.nFileSizeHigh==b.nFileSizeHigh&&a.nFileSizeLow==b.nFileSizeLow&&CompareFileTime(&a.ftLastWriteTime,&b.ftLastWriteTime)==0;}
+struct Hash {U64 size=0,lo=0,hi=0;bool operator<(const Hash& b)const{return std::tie(size,lo,hi)<std::tie(b.size,b.lo,b.hi);}};
+static bool seek0(HANDLE h){LARGE_INTEGER x{};return SetFilePointerEx(h,x,nullptr,FILE_BEGIN)!=FALSE;}
+static bool hashFile(HANDLE h,Hash& k,Progress& g) {
+    LARGE_INTEGER size{};if(!GetFileSizeEx(h,&size)||!seek0(h))return false;k.size=static_cast<U64>(size.QuadPart);
+    std::unique_ptr<XXH3_state_t,decltype(&XXH3_freeState)> st(XXH3_createState(),XXH3_freeState);if(!st||XXH3_128bits_reset(st.get())!=XXH_OK)return false;
+    std::vector<char> b(1<<20);DWORD n=0;U64 count=0;
+    do{g.update();if(g.cancel||!ReadFile(h,b.data(),static_cast<DWORD>(b.size()),&n,nullptr))return false;if(XXH3_128bits_update(st.get(),b.data(),n)!=XXH_OK)return false;count+=n;}while(n);
+    if(count!=k.size)return false;auto v=XXH3_128bits_digest(st.get());k.lo=v.low64;k.hi=v.high64;return true;
+}
+static bool exact(HANDLE a,HANDLE b,Progress& g) {
+    LARGE_INTEGER x{},y{};if(!GetFileSizeEx(a,&x)||!GetFileSizeEx(b,&y)||x.QuadPart!=y.QuadPart||!seek0(a)||!seek0(b))return false;
+    std::vector<char> m(1<<20),n(m.size());DWORD i=0,j=0;
+    do{g.update();if(g.cancel||!ReadFile(a,m.data(),static_cast<DWORD>(m.size()),&i,nullptr)||!ReadFile(b,n.data(),static_cast<DWORD>(n.size()),&j,nullptr)||i!=j||memcmp(m.data(),n.data(),i))return false;}while(i);return true;
+}
+static bool sameContent(const fs::path& a,const fs::path& b,Progress& g) {
+    Handle x(openRead(a)),y(openRead(b));BY_HANDLE_FILE_INFORMATION i{},j{};if(!x.ok()||!y.ok()||!identity(x.h,i)||!identity(y.h,j)||i.nFileSizeHigh!=j.nFileSizeHigh||i.nFileSizeLow!=j.nFileSizeLow)return false;
+    Hash m,n;if(!hashFile(x.h,m,g)||!hashFile(y.h,n,g))return false;return !(m<n)&&!(n<m);
+}
+static bool noExtraStreams(const fs::path& p) {
+    WIN32_FIND_STREAM_DATA d{};HANDLE h=FindFirstStreamW(longPath(p).c_str(),FindStreamInfoStandard,&d,0);
+    if(h==INVALID_HANDLE_VALUE)return GetLastError()==ERROR_HANDLE_EOF;
+    bool ok=true;do{if(wcscmp(d.cStreamName,L"::$DATA")!=0){ok=false;break;}}while(FindNextStreamW(h,&d));
+    DWORD e=GetLastError();FindClose(h);return ok&&e==ERROR_HANDLE_EOF;
+}
+static bool removeVerified(const fs::path& a,const fs::path& b,const BY_HANDLE_FILE_INFORMATION* original,Progress& g,bool dedup) {
+    if(dedup&&!noExtraStreams(a))return false;
+    Handle x(openRead(a,GENERIC_READ|DELETE)),y(openRead(b));BY_HANDLE_FILE_INFORMATION i{},j{};
+    if(!x.ok()||!y.ok()||!identity(x.h,i)||!identity(y.h,j)||sameId(i,j)||(original&&!unchanged(*original,i))||!exact(x.h,y.h,g))return false;
+    FILE_DISPOSITION_INFO d{};d.DeleteFile=TRUE;return SetFileInformationByHandle(x.h,FileDispositionInfo,&d,sizeof(d))!=FALSE;
+}
+static void cleanTemp(const fs::path& p){auto s=longPath(p);DWORD a=GetFileAttributesW(s.c_str());if(a!=INVALID_FILE_ATTRIBUTES){if(a&FILE_ATTRIBUTE_READONLY)SetFileAttributesW(s.c_str(),a&~FILE_ATTRIBUTE_READONLY);DeleteFileW(s.c_str());}}
+static DWORD CALLBACK copyProgress(LARGE_INTEGER,LARGE_INTEGER transferred,LARGE_INTEGER,LARGE_INTEGER,DWORD,DWORD,HANDLE,HANDLE,LPVOID ctx) {
+    auto& g=*static_cast<Progress*>(ctx);g.active=std::min(static_cast<U64>(transferred.QuadPart),g.total>g.done?g.total-g.done:0ULL);g.update();return g.cancel?PROGRESS_CANCEL:PROGRESS_CONTINUE;
+}
+static fs::path tempPath(const fs::path& parent) {
+    for(int n=0;n<100;++n){GUID id{};if(FAILED(CoCreateGuid(&id)))return {};wchar_t b[40]{};StringFromGUID2(id,b,40);auto p=parent/(std::wstring(L".PackOut-")+b+L".tmp");
+        Handle h(CreateFileW(longPath(p).c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));if(h.ok())return p;if(GetLastError()!=ERROR_FILE_EXISTS&&GetLastError()!=ERROR_ALREADY_EXISTS)return {};}
+    return {};
+}
+static bool transfer(const Node& n,const fs::path& target,Mode mode,bool replace,Progress& g) {
+    if(g.cancel)return false;g.update(&n.path,true);if(g.cancel)return false;
+    if(!safeParents(n.path)||!safeParents(target)){g.err(n.path,L"路径包含无法访问的文件夹或重解析点。");return false;}
+    if(normalizedKey(n.path)==normalizedKey(target)){g.err(n.path,L"源文件与目标文件相同。");return false;}
+    if(attr(target)!=INVALID_FILE_ATTRIBUTES&&(attr(target)&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))){g.err(n.path,L"目标不是普通文件。");return false;}
+    BY_HANDLE_FILE_INFORMATION before{};
+    // A same-volume rename preserves streams and metadata without reading all bytes.
+    if(mode==Mode::AutoDel&&!replace) {
+        Handle source(openRead(n.path,GENERIC_READ|DELETE));
+        if(source.ok()&&identity(source.h,before)){
+            auto dest=longPath(target);size_t length=offsetof(FILE_RENAME_INFO,FileName)+dest.size()*sizeof(wchar_t);
+            std::vector<BYTE> buf(length+sizeof(wchar_t),0);auto* info=reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+            info->ReplaceIfExists=FALSE;info->RootDirectory=nullptr;info->FileNameLength=static_cast<DWORD>(dest.size()*sizeof(wchar_t));memcpy(info->FileName,dest.data(),info->FileNameLength);
+            if(SetFileInformationByHandle(source.h,FileRenameInfo,info,static_cast<DWORD>(length)))return true;
+        }
+    }
+    fs::path temp;
+    {
+        Handle source(openRead(n.path));if(!source.ok()||!identity(source.h,before)){g.err(n.path,L"无法读取源文件："+errorText(GetLastError()));return false;}
+        temp=tempPath(target.parent_path());if(temp.empty()){g.err(n.path,L"无法创建目标临时文件。");return false;}
+        BOOL stop=FALSE;
+        if(!CopyFileExW(longPath(n.path).c_str(),longPath(temp).c_str(),copyProgress,&g,&stop,0)){
+            DWORD e=GetLastError();cleanTemp(temp);if(!g.cancel)g.err(n.path,errorText(e));return false;
+        }
+        if(g.cancel){cleanTemp(temp);return false;}
+        BY_HANDLE_FILE_INFORMATION after{};if(!identity(source.h,after)||!unchanged(before,after)){cleanTemp(temp);g.err(n.path,L"源文件已更改。");return false;}
+        // Recheck the target type and never replace a reparse point.
+        DWORD a=attr(target);if(a!=INVALID_FILE_ATTRIBUTES&&(!replace||(a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))){cleanTemp(temp);g.err(target,L"目标已存在或已更改。");return false;}
+        if(!MoveFileExW(longPath(temp).c_str(),longPath(target).c_str(),MOVEFILE_WRITE_THROUGH|(replace?MOVEFILE_REPLACE_EXISTING:0))){
+            DWORD e=GetLastError();cleanTemp(temp);g.err(target,errorText(e));return false;}
+    }
+    if(mode==Mode::AutoDel&&!removeVerified(n.path,target,&before,g,false)){if(!g.cancel)g.err(n.path,L"无法确认源文件可安全删除，已保留源文件。");return false;}
+    return true;
+}
+static std::wstring flatten(const fs::path& relative,const std::wstring& sep) {std::wstring s;bool first=true;for(auto& x:relative){if(!first)s+=sep;s+=x.wstring();first=false;}return s;}
+static std::wstring baseName(const fs::path& p){return p.stem().wstring();}
+static std::wstring extension(const fs::path& p){return p.extension().wstring();}
+static size_t componentLimit(const fs::path& parent){
+    wchar_t volume[MAX_PATH]{};DWORD max=255;
+    if(GetVolumePathNameW(parent.c_str(),volume,MAX_PATH)){DWORD n=0;if(GetVolumeInformationW(volume,nullptr,0,nullptr,&n,nullptr,nullptr,0)&&n)max=n;}
+    size_t pathSize=longPath(parent).size();return std::min<size_t>(max,pathSize<32760?32760-pathSize-1:0);
+}
+static std::wstring fitName(const std::wstring& name,const std::wstring& suffix,const fs::path& parent,bool& truncated) {
+    fs::path p(name);auto stem=p.stem().wstring(),ext=p.extension().wstring();size_t lim=componentLimit(parent);
+    if(stem.size()+suffix.size()+ext.size()>lim){
+        truncated=true;if(ext.size()+suffix.size()>=lim)return {};
+        size_t keep=lim-ext.size()-suffix.size();if(keep<stem.size()&&keep&&stem[keep-1]>=0xD800&&stem[keep-1]<=0xDBFF)--keep;
+        stem.resize(keep);
+    }
+    auto result=stem+suffix+ext;if(!validPart(result))return {};return result;
+}
+static std::wstring fitDirName(const std::wstring& name,const std::wstring& suffix,const fs::path& parent,bool& truncated){
+    auto s=name;size_t limit=componentLimit(parent);if(suffix.size()>=limit)return {};
+    size_t keep=limit-suffix.size();if(s.size()>keep){truncated=true;if(keep&&s[keep-1]>=0xD800&&s[keep-1]<=0xDBFF)--keep;s.resize(keep);}
+    auto result=s+suffix;while(!result.empty()&&(result.back()==L'.'||result.back()==L' '))result.pop_back();
+    return validPart(result)?result:std::wstring{};
+}
+static fs::path uniqueName(const fs::path& parent,const std::wstring& desired,Progress& g,const fs::path& src,
+                           std::set<std::wstring>* reserved=nullptr,bool numbered=false,bool directory=false) {
+    for(U64 i=numbered?1:0;i<1000000;++i){
+        bool trunc=false;auto suffix=i?L" ("+std::to_wstring(i)+L")":L"";auto name=directory?fitDirName(desired,suffix,parent,trunc):fitName(desired,suffix,parent,trunc);
+        if(name.empty()){g.err(src,L"无法生成有效的文件名。");return {};}
+        auto p=parent/name;auto k=normalizedKey(p);DWORD a=attr(p);
+        if(a==INVALID_FILE_ATTRIBUTES&&!missing(GetLastError())){g.err(p,errorText(GetLastError()));return {};}
+        if(a==INVALID_FILE_ATTRIBUTES&&(!reserved||!reserved->count(k))){
+            if(reserved)reserved->insert(k);if(trunc)g.warn(src,L"文件名过长，已截断为 "+name);return p;}
+    }g.err(src,L"无法分配唯一文件名。");return {};
+}
+static int fileChoice(const Node& n,const fs::path& target,Options& o,Progress& g,bool mixed) {
+    if(o.fileRule>=0){if(mixed&&o.fileRule==0)return 1;return o.fileRule;}
+    WIN32_FILE_ATTRIBUTE_DATA a{};GetFileAttributesExW(longPath(target).c_str(),GetFileExInfoStandard,&a);
+    auto detail=L"源文件\r\n"+n.path.wstring()+L"\r\n大小："+bytes(n.size)+L"\r\n修改日期："+stamp(n.modified)+
+        L"\r\n\r\n目标文件\r\n"+target.wstring()+L"\r\n大小："+bytes((static_cast<U64>(a.nFileSizeHigh)<<32)|a.nFileSizeLow)+L"\r\n修改日期："+stamp(a.ftLastWriteTime);
+    bool all=false;std::vector<std::wstring> v={L"替换目标中的文件",L"保留这两个文件 (重命名)",L"若文件完全相同，跳过该文件，否则保留这两个文件 (重命名)",L"跳过该文件"};
+    if(mixed)v={L"保留这两个文件 (重命名)",L"跳过该文件"};
+    int c=links(g.wnd,L"替换或跳过文件",L"目标文件夹已有文件"+target.filename().wstring(),detail,v,L"对所有当前项目执行此操作",&all);
+    if(c<0){g.cancel=true;return -1;}if(mixed)return c?3:1;if(all)o.fileRule=c;return c;
+}
+static int dirChoice(const Node& n,const fs::path& target,Options& o,Progress& g,bool mixed) {
+    if(o.dirRule>=0)return mixed&&o.dirRule==0?1:o.dirRule;
+    bool all=false;std::vector<std::wstring> v={L"合并文件夹",L"保留这两个文件夹 (重命名)",L"跳过该文件夹"};
+    if(mixed)v={L"保留这两个文件夹 (重命名)",L"跳过该文件夹"};
+    int c=links(g.wnd,L"确认文件夹替换",L"目标已有文件夹"+target.filename().wstring(),n.path.wstring()+L"\r\n"+target.wstring(),v,L"对所有当前项目执行此操作",&all);
+    if(c<0){g.cancel=true;return -1;}if(mixed)return c?2:1;if(all)o.dirRule=c;return c;
+}
+static void skipTree(const Node& n,Progress& g){if(!n.valid)return;if(n.dir()){for(auto& c:n.children)skipTree(c,g);}else g.skip(n.path);}
+static bool protectedTarget(const fs::path& p,const std::vector<fs::path>& roots){for(auto& r:roots)if(beneath(p,r))return true;return false;}
+static void packNode(const Node& n,fs::path target,Mode mode,Options& o,Progress& g,const std::vector<fs::path>& roots) {
+    if(!n.valid||g.cancel)return;g.update(&n.path,true);if(g.cancel)return;
+    if(!safeParents(target)||!safeParents(n.path)||protectedTarget(target,roots)){g.err(n.path,L"目标位于选中的源文件夹内。");g.finishFile(n.weight);return;}
+    DWORD a=attr(target);
+    if(a==INVALID_FILE_ATTRIBUTES&&!missing(GetLastError())){g.err(target,errorText(GetLastError()));g.finishFile(n.weight);return;}
+    if(n.dir()){
+        if(a!=INVALID_FILE_ATTRIBUTES){
+            int c=dirChoice(n,target,o,g,(a&FILE_ATTRIBUTE_DIRECTORY)==0||(a&FILE_ATTRIBUTE_REPARSE_POINT)!=0);
+            if(c<0)return;if(c==2){skipTree(n,g);g.finishFile(n.weight);return;}
+            if(c==1){target=uniqueName(target.parent_path(),target.filename().wstring(),g,n.path,nullptr,true,true);if(target.empty()){g.finishFile(n.weight);return;}a=INVALID_FILE_ATTRIBUTES;}
+        }
+        if(a==INVALID_FILE_ATTRIBUTES&&!CreateDirectoryW(longPath(target).c_str(),nullptr)){g.err(target,errorText(GetLastError()));g.finishFile(n.weight);return;}
+        if(attr(target)&FILE_ATTRIBUTE_REPARSE_POINT){g.err(target,L"目标是重解析点。");g.finishFile(n.weight);return;}
+        for(auto& c:n.children){if(g.cancel)break;packNode(c,target/c.path.filename(),mode,o,g,roots);}
+        if(mode==Mode::AutoDel&&!g.cancel&&!RemoveDirectoryW(longPath(n.path).c_str())&&GetLastError()!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(GetLastError()));
+        return;
+    }
+    bool replace=false;
+    if(a!=INVALID_FILE_ATTRIBUTES){
+        bool mixed=(a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))!=0;int c=fileChoice(n,target,o,g,mixed);if(c<0)return;
+        if(c==3){g.skip(n.path);g.finishFile(n.weight);return;}
+        if(c==2&&!mixed&&sameContent(n.path,target,g)){
+            if(mode!=Mode::AutoDel||removeVerified(n.path,target,nullptr,g,true)){++g.duplicate;g.finishFile(n.weight);return;}
+            // A hash match alone cannot authorize deleting an original.
+            if(g.cancel)return;
+        }
+        if(c==0&&!mixed)replace=true;
+        else{target=uniqueName(target.parent_path(),target.filename().wstring(),g,n.path,nullptr,true);if(target.empty()){g.finishFile(n.weight);return;}}
+    }
+    if(transfer(n,target,mode,replace,g))++g.success;
+    if(!g.cancel)g.finishFile(n.weight);
+}
+struct Flat {const Node* node;fs::path relative;std::wstring raw,desired;bool original=false;};
+static std::vector<Flat> flattenTree(const std::vector<const Node*>& roots,bool merge,int naming,const std::wstring& sep) {
+    struct Entry{const Node* n;fs::path rel;};std::deque<Entry> q;std::vector<Flat> out;
+    for(auto* n:roots)if(n->valid)q.push_back({n,merge?n->path.filename():fs::path{}});
+    while(!q.empty()){
+        auto e=std::move(q.front());q.pop_front();
+        if(!e.n->valid)continue;
+        if(!e.n->dir()){auto raw=e.n->path.filename().wstring();out.push_back({e.n,e.rel,raw,flatten(e.rel,sep),false});continue;}
+        if(naming==1){for(auto& c:e.n->children)q.push_back({&c,e.rel/c.path.filename()});}
+        else{for(auto it=e.n->children.rbegin();it!=e.n->children.rend();++it)q.push_front({&*it,e.rel/it->path.filename()});}
+    }return out;
+}
+static fs::path makeOutput(const fs::path& parent,const std::wstring& name,Progress& g,const fs::path& source) {
+    for(U64 i=0;i<1000000;++i){bool trunc=false;auto fit=fitDirName(name,i?L" ("+std::to_wstring(i)+L")":L"",parent,trunc);
+        if(fit.empty()){g.err(source,L"无法生成有效的文件夹名称。");return {};}
+        auto p=parent/fit;if(CreateDirectoryW(longPath(p).c_str(),nullptr)){if(trunc)g.warn(source,L"文件夹名称过长，已截断为 "+fit);g.addDest(p);return p;}
+        DWORD e=GetLastError();if(e!=ERROR_ALREADY_EXISTS&&e!=ERROR_FILE_EXISTS){g.err(p,errorText(e));return {};}
+    }g.err(source,L"无法创建目标文件夹。");return {};
+}
+static void takeGroup(const std::vector<const Node*>& roots,bool merge,Options& o,Progress& g) {
+    if(roots.empty()||g.cancel)return;
+    auto first=roots.front()->path;std::wstring name=first.filename().wstring();
+    if(merge)name+=L" and "+std::to_wstring(roots.size()-1)+L" folders";name+=L" (TakeOut)";
+    auto output=makeOutput(first.parent_path(),name,g,first);
+    if(output.empty()){for(auto* r:roots)g.finishFile(r->weight);return;}
+    auto files=flattenTree(roots,merge,o.naming,o.sep);
+    std::set<std::wstring> reserved,originals;
+    // Reserve the first occurrence of every original name before assigning conflict names.
+    if(o.naming!=2)for(auto& f:files){auto key=normalizedKey(fs::path(f.raw));if(originals.insert(key).second){f.original=true;bool truncated=false;auto fit=fitName(f.raw,L"",output,truncated);if(!fit.empty())reserved.insert(normalizedKey(output/fit));}}
+    std::map<std::wstring,U64> sequence;std::map<Hash,std::vector<fs::path>> hashes;std::map<U64,size_t> sizes;
+    if(o.dedup)for(auto& f:files)++sizes[f.node->size];
+    for(auto& f:files){
+        if(g.cancel)break;auto& n=*f.node;g.update(&n.path,true);if(g.cancel)break;
+        Hash hash{};bool hashed=false,dup=false;
+        if(o.dedup&&sizes[n.size]>1){Handle h(openRead(n.path));BY_HANDLE_FILE_INFORMATION info{};
+            if(h.ok()&&identity(h.h,info)&&hashFile(h.h,hash,g)){hashed=true;auto it=hashes.find(hash);if(it!=hashes.end())for(auto& prev:it->second)if(sameContent(n.path,prev,g)){dup=true;break;}}
+            else if(!g.cancel)g.warn(n.path,L"无法计算文件哈希，保留文件。");}
+        if(g.cancel)break;if(dup){++g.duplicate;g.finishFile(n.weight);continue;}
+        fs::path dest;
+        if(o.naming!=2&&f.original){
+            bool trunc=false;auto fit=fitName(f.raw,L"",output,trunc);if(!fit.empty()&&!filePresent(output/fit)){dest=output/fit;if(trunc)g.warn(n.path,L"文件名过长，已截断为 "+fit);}
+            else dest=uniqueName(output,f.raw,g,n.path,&reserved,true);
+        }else if(o.naming==0){
+            auto& index=sequence[normalizedKey(fs::path(f.raw))];
+            for(unsigned tries=0;tries<1000000;++tries){
+                auto generated=renderName(o.pattern,baseName(fs::path(f.raw)),++index)+extension(fs::path(f.raw));
+                bool trunc=false;auto fit=fitName(generated,L"",output,trunc);
+                if(fit.empty()){g.err(n.path,L"无法生成有效的文件名。");break;}
+                auto p=output/fit;auto k=normalizedKey(p);
+                if(trunc){dest=uniqueName(output,generated,g,n.path,&reserved);break;}
+                if(!reserved.count(k)&&!filePresent(p)){reserved.insert(k);dest=p;break;}
+            }
+            if(dest.empty()&&!g.cancel)g.err(n.path,L"未能分配模板文件名。");
+        }else dest=uniqueName(output,f.desired,g,n.path,&reserved);
+        if(dest.empty()){g.finishFile(n.weight);continue;}
+        if(transfer(n,dest,Mode::TakeOut,false,g)){++g.success;if(hashed){
+            // Index the committed copy, not an unverified pre-copy snapshot.
+            Handle h(openRead(dest));Hash actual{};if(h.ok()&&hashFile(h.h,actual,g))hashes[actual].push_back(dest);}}
+        if(!g.cancel)g.finishFile(n.weight);
+    }
+}
+static int runBatch(std::vector<fs::path> raw,Mode mode,Options o={}) {
+    if(raw.empty())return 2;
+    std::vector<fs::path> roots;
+    for(auto& p:raw){auto q=normalize(p.wstring());if(q.empty())continue;bool duplicate=false;for(auto& r:roots)if(normalizedKey(q)==normalizedKey(r)){duplicate=true;break;}if(!duplicate)roots.push_back(q);}
+    if(roots.empty())return 2;
+    if(mode==Mode::TakeOut&&!takeOptions(o,roots.size()))return 2;
+    Progress g(mode);if(!g.create())return 1;std::vector<Node> nodes;std::vector<fs::path> accepted;
+    for(auto& p:roots){
+        if(g.cancel)break;bool overlap=false;for(auto& r:roots)if(normalizedKey(p)!=normalizedKey(r)&&beneath(p,r)){overlap=true;break;}
+        if(overlap){g.warn(p,L"已选择上级文件夹，跳过重复任务。");continue;}
+        DWORD a=attr(p);if(!safeParents(p)||p==p.root_path()||a==INVALID_FILE_ATTRIBUTES||!(a&FILE_ATTRIBUTE_DIRECTORY)||(a&FILE_ATTRIBUTE_REPARSE_POINT)){g.err(p,L"无法读取文件夹。");continue;}
+        auto n=scan(p,g);if(!n.valid)continue;g.total+=n.weight;nodes.push_back(std::move(n));accepted.push_back(p);
+    }
+    g.start();
+    if(mode==Mode::TakeOut){if(o.merge){std::vector<const Node*> all;for(auto& n:nodes)all.push_back(&n);takeGroup(all,true,o,g);}else for(auto& n:nodes)takeGroup({&n},false,o,g);}
+    else for(auto& n:nodes){
+        if(g.cancel)break;g.addDest(n.path.parent_path());for(auto& c:n.children){if(g.cancel)break;packNode(c,n.path.parent_path()/c.path.filename(),mode,o,g,roots);}
+        if(mode==Mode::AutoDel&&!g.cancel&&!RemoveDirectoryW(longPath(n.path).c_str())&&GetLastError()!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(GetLastError()));
+    }
+    return g.finish(o.report);
+}
+static int runFolder(const std::wstring& p,Mode m){return runBatch({fs::path(p)},m);}

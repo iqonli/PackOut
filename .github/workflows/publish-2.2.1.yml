@@ -1,0 +1,56 @@
+name: Publish PackOut 2.2.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Compile PackOut 2.2.1
+        shell: cmd
+        run: >
+          cl /nologo /std:c++17 /EHsc /W4 /utf-8 /O2 /MT PackOut2.cpp
+          /Fe:PackOut2-${{ matrix.arch }}.exe
+          /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
+      - name: Upload raw binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: PackOut2-${{ matrix.arch }}
+          path: PackOut2-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download both architectures
+        uses: actions/download-artifact@v4
+        with:
+          pattern: PackOut2-*
+          merge-multiple: true
+          path: dist
+      - name: Verify files
+        run: |
+          test -s dist/PackOut2-x64.exe
+          test -s dist/PackOut2-x86.exe
+      - name: Publish v2.2.1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v2.2.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v2.2.1 dist/PackOut2-x64.exe dist/PackOut2-x86.exe --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create v2.2.1 dist/PackOut2-x64.exe dist/PackOut2-x86.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "PackOut 2.2.1" --notes "PackIn 历史自动刷新、清理失败文件可在资源管理器中手动选中、只读文件宽松清理、终端成功输入清屏。含 x64/x86 独立 EXE。"
+          fi

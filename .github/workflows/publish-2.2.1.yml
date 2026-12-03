@@ -1,6 +1,9 @@
 name: Publish PackOut 2.2.1
 
 on:
+  push:
+    paths:
+      - '.github/workflows/publish-2.2.1.yml'
   workflow_dispatch:
 
 permissions:

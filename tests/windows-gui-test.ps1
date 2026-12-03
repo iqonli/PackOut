@@ -481,11 +481,12 @@ try{
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
             $congrats=Window $p '恭喜' '“Music (PackIn) (1)”与原目录完全一致'
             Capture '17b-packin-equal' $congrats
-            UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件' 'Pane')
+            UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件，并恢复目录名称' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
             Check (!(Test-Path -LiteralPath "$root\packin\01 (1).flac")) 'verified original moved file removed only on approval'
-            Check ([IO.File]::Exists("$root\packin\Music (PackIn) (1)\01.flac")) 'restore original name and unique directory'
-            Check (([IO.File]::ReadAllText("$root\packin\Music (PackIn) (1)\Album\02.flac")) -eq 'nested audio') 'restore original hierarchy'
+            Check (!(Test-Path -LiteralPath "$root\packin\Album")) 'PackOut-created output directory removed after cleanup'
+            Check ([IO.File]::Exists("$root\packin\Music\01.flac")) 'restore original name and unique directory'
+            Check (([IO.File]::ReadAllText("$root\packin\Music\Album\02.flac")) -eq 'nested audio') 'restore original hierarchy'
             Check (([IO.File]::ReadAllText("$root\packin\01.flac")) -eq 'old audio') 'existing destination untouched'
             Check ([IO.File]::Exists("$root\packin\video.mp4")) 'unchecked root untouched'
             Check (Test-Path -LiteralPath $log) 'partially restored batch retains log'
@@ -580,10 +581,10 @@ try{
             UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
             $congrats=Window $p '恭喜' '“Folder (PackIn)”与原目录完全一致'
             Capture '24-packin-recursive-equal' $congrats
-            UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件' 'Pane')
+            UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件，并恢复目录名称' 'Pane')
             $h=Window $p 'PackOut - PackIn' '历史记录'
-            Check (([IO.File]::ReadAllText("$root\packin-recursive\Folder (PackIn)\Folder1\Folder2\Folder3\2.txt")) -eq 'two') 'recursive full original hierarchy restored'
-            Check (Test-Path -LiteralPath "$root\packin-recursive\Folder (PackIn)\Folder1\Folder2\Empty") 'recursive empty directory restored'
+            Check (([IO.File]::ReadAllText("$root\packin-recursive\Folder\Folder1\Folder2\Folder3\2.txt")) -eq 'two') 'recursive full original hierarchy restored'
+            Check (Test-Path -LiteralPath "$root\packin-recursive\Folder\Folder1\Folder2\Empty") 'recursive empty directory restored'
             Check (!(Test-Path -LiteralPath "$root\packin-recursive\1.txt")) 'recursive approved cleanup deletes output file'
             Check (!(Test-Path -LiteralPath $log)) 'recursive history completed'
             Check ([GUI]::Close($h)) 'close recursive PackIn'
@@ -639,7 +640,7 @@ try{
             $locked=Join-Path $root 'packin-cleanup\b.txt'
             $lock=[IO.File]::Open($locked,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
             try {
-                UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件' 'Pane')
+                UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件，并恢复目录名称' 'Pane')
                 $report=Window $p 'PackOut' '详细信息'
                 [void](FindChild $report 'FAILED=1')
                 Capture '25-packin-cleanup-failed' $report
@@ -660,8 +661,8 @@ try{
             $h=Window $p 'PackOut - PackIn' '历史记录'
             Check (!(Test-Path -LiteralPath $locked)) 'cleanup retry removes remaining verified file'
             Check (!(Test-Path -LiteralPath "$root\packin-cleanup\a.txt")) 'cleanup retry does not repeat completed deletion'
-            Check (([IO.File]::ReadAllText("$root\packin-cleanup\Cleanup (PackIn)\a.txt")) -eq 'alpha') 'restored first file intact'
-            Check (([IO.File]::ReadAllText("$root\packin-cleanup\Cleanup (PackIn)\b.txt")) -eq 'beta') 'restored second file intact'
+            Check (([IO.File]::ReadAllText("$root\packin-cleanup\Cleanup\a.txt")) -eq 'alpha') 'restored first file intact'
+            Check (([IO.File]::ReadAllText("$root\packin-cleanup\Cleanup\b.txt")) -eq 'beta') 'restored second file intact'
             Check (!(Test-Path -LiteralPath $log)) 'cleanup retry removes finished history'
             Capture '26-packin-cleanup-retry' $h
             Check ([GUI]::Close($h)) 'close cleanup PackIn'
@@ -723,6 +724,66 @@ try{
             Check (!(Test-Path -LiteralPath $log)) 'clearing failed-only root ends history'
             Check ([GUI]::Close($h)) 'close mixed PackIn'
             EndProcess $p
+
+            # An idle PackIn window must no longer lock out a new AutoDel.
+            $live=Join-Path $root 'packin-live-history\Live'
+            Put "$live\new.txt" 'NEW'
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            $move=Launch @('--autodel',$live)
+            EndProcess $move
+            Check ([IO.File]::Exists("$root\packin-live-history\new.txt")) 'AutoDel works while PackIn history remains open'
+            Check (Test-Path -LiteralPath $log) 'concurrent AutoDel writes history'
+            Check ([GUI]::Close($h)) 'close idle PackIn'
+            EndProcess $p
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            TreeKey (Id $h 301) 32
+            Click $h (Id $h 304)
+            $confirm=Window $p 'PackOut - PackIn' '清除历史'
+            UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
+            Check (!(Test-Path -LiteralPath $log)) 'live AutoDel history can be cleared'
+            Check ([GUI]::Close($h)) 'close live PackIn'
+            EndProcess $p
+
+            # Rename conflict must keep both user data and the restored copy.
+            $a=Join-Path $root 'packin-rename-conflict\Target'
+            Put "$a\data.txt" 'ORIGINAL'
+            $move=Launch @('--autodel',$a);EndProcess $move
+            Put "$a\blocker.txt" 'USER DATA'
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            TreeKey (Id $h 301) 32
+            Click $h (Id $h 303)
+            $confirm=Window $p 'PackOut - PackIn' 'CHECK'
+            UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
+            $congrats=Window $p '恭喜' '“Target (PackIn)”与原目录完全一致'
+            UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件，并恢复目录名称' 'Pane')
+            $renameError=Window $p '恢复失败' '恢复'
+            Capture '27-packin-rename-conflict' $renameError
+            UiPhysicalClick $renameError (UiFind $renameError '行' 'Pane')
+            $report=Window $p 'PackOut' '详细信息'
+            [void](FindChild $report 'FAILED=1')
+            Click $report (Id $report 8)
+            Check (([IO.File]::ReadAllText("$a\blocker.txt")) -eq 'USER DATA') 'rename conflict never overwrites existing source'
+            Check (([IO.File]::ReadAllText("$root\packin-rename-conflict\Target (PackIn)\data.txt")) -eq 'ORIGINAL') 'rename conflict retains recovered copy'
+            Check (Test-Path -LiteralPath $log) 'rename failure retains history'
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check ([GUI]::Close($h)) 'close rename-conflict PackIn'
+            EndProcess $p
+            Remove-Item -LiteralPath $a -Recurse -Force
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            TreeKey (Id $h 301) 32
+            Click $h (Id $h 303)
+            $confirm=Window $p 'PackOut - PackIn' 'CHECK'
+            UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (([IO.File]::ReadAllText("$a\data.txt")) -eq 'ORIGINAL') 'rename retry succeeds without duplicate confirmation'
+            Check (!(Test-Path -LiteralPath $log)) 'rename retry clears completed history'
+            Check ([GUI]::Close($h)) 'close rename-retry PackIn'
+            EndProcess $p
+
         }finally{
             foreach($proc in @($p,$move)){if($proc -and !$proc.HasExited){Stop-Process -Id $proc.Id -Force;[void]$proc.WaitForExit(3000)}}
             if(Test-Path -LiteralPath $log){Copy-Item -LiteralPath $log -Destination "$Output\packin-test-history.log" -Force;Remove-Item -LiteralPath $log -Force}

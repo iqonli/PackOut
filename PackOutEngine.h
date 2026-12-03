@@ -542,6 +542,24 @@ static bool removeVerified(const fs::path& a,const fs::path& b,const BY_HANDLE_F
     if(dedup&&!historyBeforeMove(x.h,b,g))return false;
     FILE_DISPOSITION_INFO d{};d.DeleteFile=TRUE;return SetFileInformationByHandle(x.h,FileDispositionInfo,&d,sizeof(d))!=FALSE;
 }
+// Retry cleanup after a verified byte match. The fallback supports read-only
+// files and files with extra streams without allowing deletion of changed data.
+static bool removePackInCopy(const fs::path& copy,const fs::path& restored,Progress& g){
+    if(removeVerified(copy,restored,nullptr,g,true))return true;
+    if(g.cancel||!safeParents(copy)||!safeParents(restored))return false;
+    DWORD flags=attr(copy);
+    if(flags==INVALID_FILE_ATTRIBUTES||(flags&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return false;
+    {
+        Handle x(openRead(copy)),y(openRead(restored));BY_HANDLE_FILE_INFORMATION a{},b{},after{};
+        if(!x.ok()||!y.ok()||!identity(x.h,a)||!identity(y.h,b)||sameId(a,b)||!exact(x.h,y.h,g)||
+           !identity(x.h,after)||!unchanged(a,after))return false;
+    }
+    bool readonly=(flags&FILE_ATTRIBUTE_READONLY)!=0;
+    if(readonly&&!SetFileAttributesW(longPath(copy).c_str(),flags&~FILE_ATTRIBUTE_READONLY))return false;
+    bool ok=DeleteFileW(longPath(copy).c_str())!=FALSE;
+    if(!ok&&readonly)SetFileAttributesW(longPath(copy).c_str(),flags);
+    return ok;
+}
 static void cleanTemp(const fs::path& p){auto s=longPath(p);DWORD a=GetFileAttributesW(s.c_str());if(a!=INVALID_FILE_ATTRIBUTES){if(a&FILE_ATTRIBUTE_READONLY)SetFileAttributesW(s.c_str(),a&~FILE_ATTRIBUTE_READONLY);DeleteFileW(s.c_str());}}
 static DWORD CALLBACK copyProgress(LARGE_INTEGER,LARGE_INTEGER transferred,LARGE_INTEGER,LARGE_INTEGER,DWORD,DWORD,HANDLE,HANDLE,LPVOID ctx) {
     auto& g=*static_cast<Progress*>(ctx);g.active=std::min(static_cast<U64>(transferred.QuadPart),g.total>g.done?g.total-g.done:0ULL);g.update();return g.cancel?PROGRESS_CANCEL:PROGRESS_CONTINUE;

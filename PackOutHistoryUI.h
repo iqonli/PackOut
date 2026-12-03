@@ -113,15 +113,15 @@ static void finalizePackIn(HistoryStore& store,HistoryOperation& o,HistoryRoot& 
         if(f.state!=L'U'||f.dest.empty()||!f.dest.is_absolute()||
            !beneath(f.dest,r.source.parent_path())||!beneath(target,r.output)||
            otherHistoryNeeds(store,f)||!noExtraStreams(target)){
-            g.err(f.dest,L"无法确认PackOut文件可安全删除，已保留。");
+            g.err(f.dest,L"无法确认PackOut文件可安全删除，已保留。");g.keep(f.dest);
         }else{
             DWORD a=attr(f.dest);
             if(a==INVALID_FILE_ATTRIBUTES&&missing(GetLastError())){
                 // A deletion may have completed just before the previous process stopped.
                 f.cleaned=true;store.save(o,r,f);
-            }else if(removeVerified(f.dest,target,nullptr,g,true)){
+            }else if(removePackInCopy(f.dest,target,g)){
                 f.cleaned=true;store.save(o,r,f);
-            }else if(!g.cancel)g.err(f.dest,L"无法确认PackOut文件可安全删除，已保留。");
+            }else if(!g.cancel){g.err(f.dest,L"无法确认PackOut文件可安全删除，已保留。");g.keep(f.dest);}
         }
         if(!g.cancel)g.finishFile(f.size);
     }

@@ -53,8 +53,9 @@ static HFONT uiFont() {
         return SystemParametersInfoW(SPI_GETNONCLIENTMETRICS,sizeof(n),&n,0)?CreateFontIndirectW(&n.lfMessageFont):static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));}();
     return f;
 }
+static int uiScale(int value){static int dpi=[](){HDC dc=GetDC(nullptr);int d=dc?GetDeviceCaps(dc,LOGPIXELSX):96;if(dc)ReleaseDC(nullptr,dc);return d?d:96;}();return MulDiv(value,dpi,96);}
 static HWND control(HWND p,const wchar_t* cls,const std::wstring& s,DWORD style,int x,int y,int w,int h,int id=0,DWORD ex=0) {
-    HWND c=CreateWindowExW(ex,cls,s.c_str(),WS_CHILD|WS_VISIBLE|style,x,y,w,h,p,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
+    HWND c=CreateWindowExW(ex,cls,s.c_str(),WS_CHILD|WS_VISIBLE|style,uiScale(x),uiScale(y),uiScale(w),uiScale(h),p,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
     if(c) SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(uiFont()),TRUE);
     return c;
 }
@@ -149,7 +150,7 @@ struct InputDialog {
     }
     int run(bool p,std::wstring& v) {
         pattern=p;value=v;WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.Input";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
-        RECT r{0,0,524,p?480:380};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
+        RECT r{0,0,uiScale(524),uiScale(p?480:380)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
         wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,L"PackOut.Input",L"重命名",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
         if(!wnd)return -1;SetForegroundWindow(wnd);SetFocus(edit);MSG m;
         while(IsWindow(wnd)&&GetMessageW(&m,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&m)){TranslateMessage(&m);DispatchMessageW(&m);}
@@ -207,7 +208,7 @@ struct Progress {
     }
     bool create() {
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.Progress";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
-        wnd=CreateWindowExW(0,c.lpszClassName,L"PackOut",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,640,265,nullptr,nullptr,c.hInstance,this);
+        wnd=CreateWindowExW(0,c.lpszClassName,L"PackOut",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,uiScale(640),uiScale(265),nullptr,nullptr,c.hInstance,this);
         if(!wnd)return false;
         modeLabel=control(wnd,L"STATIC",std::wstring(L"MODE=")+modeName(mode),0,16,15,600,24);
         current=control(wnd,L"STATIC",L"正在扫描…",SS_PATHELLIPSIS,16,48,600,24);
@@ -249,9 +250,9 @@ struct Progress {
         }
         if(!out.empty()||(!failed&&!warnings&&!skipped&&!cancel)){DestroyWindow(wnd);return cancel?2:failed?1:0;}
         for(HWND c:{current,percent,bar,amount})ShowWindow(c,SW_HIDE);
-        SetWindowPos(wnd,nullptr,0,0,680,560,SWP_NOMOVE|SWP_NOZORDER);
+        SetWindowPos(wnd,nullptr,0,0,uiScale(680),uiScale(560),SWP_NOMOVE|SWP_NOZORDER);
         summaryLabel=control(wnd,L"STATIC",L"TOTAL="+std::to_wstring(success+failed+duplicate+skipped),0,16,48,600,24);
-        MoveWindow(successLabel,16,80,180,24,TRUE);MoveWindow(failureLabel,210,80,180,24,TRUE);
+        MoveWindow(successLabel,uiScale(16),uiScale(80),uiScale(180),uiScale(24),TRUE);MoveWindow(failureLabel,uiScale(210),uiScale(80),uiScale(180),uiScale(24),TRUE);
         SetWindowTextW(successLabel,(L"SUCCESS="+std::to_wstring(success)).c_str());SetWindowTextW(failureLabel,(L"FAILED="+std::to_wstring(failed)).c_str());
         duplicateLabel=control(wnd,L"STATIC",L"DUPLICATE="+std::to_wstring(duplicate),0,16,112,180,24);
         warningLabel=control(wnd,L"STATIC",L"WARNING="+std::to_wstring(warnings),0,210,112,180,24);
@@ -415,14 +416,14 @@ static int fileChoice(const Node& n,const fs::path& target,Options& o,Progress& 
     bool all=false;std::vector<std::wstring> v={L"替换目标中的文件",L"保留这两个文件 (重命名)",L"若文件完全相同，跳过该文件，否则保留这两个文件 (重命名)",L"跳过该文件"};
     if(mixed)v={L"保留这两个文件 (重命名)",L"跳过该文件"};
     int c=links(g.wnd,L"替换或跳过文件",L"目标文件夹已有文件"+target.filename().wstring(),detail,v,L"对所有当前项目执行此操作",&all,mixed?0:1);
-    if(c<0){g.cancel=true;return -1;}if(mixed)return c?3:1;if(all)o.fileRule=c;return c;
+    if(c<0){g.cancel=true;return -1;}if(mixed)c=c?3:1;if(all)o.fileRule=c;return c;
 }
 static int dirChoice(const Node& n,const fs::path& target,Options& o,Progress& g,bool mixed) {
     if(o.dirRule>=0)return mixed&&o.dirRule==0?1:o.dirRule;
     bool all=false;std::vector<std::wstring> v={L"合并文件夹",L"保留这两个文件夹 (重命名)",L"跳过该文件夹"};
     if(mixed)v={L"保留这两个文件夹 (重命名)",L"跳过该文件夹"};
     int c=links(g.wnd,L"确认文件夹替换",L"目标已有文件夹"+target.filename().wstring(),n.path.wstring()+L"\r\n"+target.wstring(),v,L"对所有当前项目执行此操作",&all);
-    if(c<0){g.cancel=true;return -1;}if(mixed)return c?2:1;if(all)o.dirRule=c;return c;
+    if(c<0){g.cancel=true;return -1;}if(mixed)c=c?2:1;if(all)o.dirRule=c;return c;
 }
 static void skipTree(const Node& n,Progress& g){if(!n.valid)return;if(n.dir()){for(auto& c:n.children)skipTree(c,g);}else g.skip(n.path);}
 static bool protectedTarget(const fs::path& p,const std::vector<fs::path>& roots){for(auto& r:roots)if(beneath(p,r))return true;return false;}
@@ -475,8 +476,8 @@ static std::vector<Flat> flattenTree(const std::vector<const Node*>& roots,bool 
         else{for(auto it=e.n->children.rbegin();it!=e.n->children.rend();++it)q.push_front({&*it,e.rel/it->path.filename()});}
     }return out;
 }
-static fs::path makeOutput(const fs::path& parent,const std::wstring& name,Progress& g,const fs::path& source) {
-    for(U64 i=0;i<1000000;++i){bool trunc=false;auto fit=fitDirName(name,i?L" ("+std::to_wstring(i)+L")":L"",parent,trunc);
+static fs::path makeOutput(const fs::path& parent,const std::wstring& name,Progress& g,const fs::path& source,const std::wstring& tail) {
+    for(U64 i=0;i<1000000;++i){bool trunc=false;auto fit=fitDirName(name,tail+(i?L" ("+std::to_wstring(i)+L")":L""),parent,trunc);
         if(fit.empty()){g.err(source,L"无法生成有效的文件夹名称。");return {};}
         auto p=parent/fit;if(CreateDirectoryW(longPath(p).c_str(),nullptr)){if(trunc)g.warn(source,L"文件夹名称过长，已截断为 "+fit);g.addDest(p);return p;}
         DWORD e=GetLastError();if(e!=ERROR_ALREADY_EXISTS&&e!=ERROR_FILE_EXISTS){g.err(p,errorText(e));return {};}
@@ -485,9 +486,9 @@ static fs::path makeOutput(const fs::path& parent,const std::wstring& name,Progr
 static void takeGroup(const std::vector<const Node*>& roots,bool merge,Options& o,Progress& g,const fs::path& receivedFirst={},size_t receivedCount=0) {
     if(roots.empty()||g.cancel)return;
     auto first=receivedFirst.empty()?roots.front()->path:receivedFirst;std::wstring name=first.filename().wstring();
-    if(merge)name+=L" and "+std::to_wstring((receivedCount?receivedCount:roots.size())-1)+L" folders";name+=L" (TakeOut)";
+    std::wstring tail=merge?L" and "+std::to_wstring((receivedCount?receivedCount:roots.size())-1)+L" folders (TakeOut)":L" (TakeOut)";
     if(!safeParents(first)){g.err(first,L"无法访问输出文件夹的上级目录。");for(auto* r:roots)g.finishFile(r->weight);return;}
-    auto output=makeOutput(first.parent_path(),name,g,first);
+    auto output=makeOutput(first.parent_path(),name,g,first,tail);
     if(output.empty()){for(auto* r:roots)g.finishFile(r->weight);return;}
     auto files=flattenTree(roots,merge,o.naming,o.sep);
     std::set<std::wstring> reserved,originals;

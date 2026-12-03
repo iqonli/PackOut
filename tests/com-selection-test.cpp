@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 #include <filesystem>
 #include <vector>
+#include <string>
 #include <iostream>
 #pragma comment(lib,"ole32.lib")
 #pragma comment(lib,"shell32.lib")

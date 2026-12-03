@@ -643,6 +643,7 @@ try{
                 UiPhysicalClick $congrats (UiFind $congrats '删除PackOut的文件，并恢复目录名称' 'Pane')
                 $report=Window $p 'PackOut' '详细信息'
                 [void](FindChild $report 'FAILED=1')
+                Check ([GUI]::IsWindowEnabled((Id $report 203))) 'manual deletion button shown for retained PackOut files'
                 Capture '25-packin-cleanup-failed' $report
                 Click $report (Id $report 8)
             }finally{$lock.Dispose()}
@@ -734,6 +735,9 @@ try{
             EndProcess $move
             Check ([IO.File]::Exists("$root\packin-live-history\new.txt")) 'AutoDel works while PackIn history remains open'
             Check (Test-Path -LiteralPath $log) 'concurrent AutoDel writes history'
+            Start-Sleep -Milliseconds 1600
+            $historyNodes=@([GUI]::TreeNames((Id $h 301)))
+            Check ((@($historyNodes | Where-Object {$_ -match 'Live'})).Count -gt 0) 'PackIn history refreshes automatically after external AutoDel'
             Check ([GUI]::Close($h)) 'close idle PackIn'
             EndProcess $p
             $p=Launch @('--undo')

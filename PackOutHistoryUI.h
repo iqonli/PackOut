@@ -491,8 +491,9 @@ struct PackInWindow {
         }
     }
     void showDetails(){
-        if(busy)return;modal=true;
+        if(busy)return;
         auto* row=itemRow(reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_CARET,0)));if(!row)return;
+        modal=true;
         PackInDetail d;d.op=row->op;d.only=row->root;d.content=historyTime(row->op->ms,true)+L"\r\n\r\n";
         U64 success=0,failed=0,duplicate=0,warning=0,restored=0;for(auto& rv:row->op->roots){auto& r=rv.second;if(row->root&&row->root!=&r)continue;success+=historyCount(r,L'S')+historyCount(r,L'U');failed+=historyCount(r,L'F');duplicate+=historyCount(r,L'D');warning+=r.warnings;restored+=historyCount(r,L'U');}
         d.counts=L"SUCCESS="+std::to_wstring(success)+L"  FAILED="+std::to_wstring(failed)+L"  DUPLICATE="+std::to_wstring(duplicate)+L"  WARNING="+std::to_wstring(warning)+L"  RESTORED="+std::to_wstring(restored);

@@ -1,4 +1,4 @@
-# PackOut 2.1.0
+# PackOut 2.2.0
 
 三种文件夹右键操作，单 EXE，支持 x64 / x86。原版 PackOut.cpp 保留。
 
@@ -20,6 +20,10 @@
     PackOut2.exe --uninstall
 
 --list= 读取 UTF-8（允许 BOM）文本，每行一个目录。多个目录按传入顺序处理。命令行可选预设：--conflict=replace|rename|dedup|skip，--folder-conflict=merge|rename|skip；TakeOut --name=original|shallow|path、--pattern=、--separator=、--merge、--dedup。提供任意 TakeOut 命名预设时跳过设置窗口。--report= 写 UTF-8 报告并不等待最终报告窗口，适合自动化；退出码 0 成功、1 失败、2 取消或参数错误。
+
+## PackIn（撤销操作）
+
+主菜单 5 或 `--undo` / `--packin` 打开历史树，按时间倒序，可按批次或原文件夹勾选。AutoDel 写入 `%LOCALAPPDATA%\PackOut\history.log`（UTF-8，Unix 毫秒时间戳）。只撤销 SUCCESS，验证 XXH3-128 后移回原父目录下的 `原名 (PackIn)`，冲突时追加 ` (1)`。保留原相对路径及文件名，不覆盖任何文件。部分失败保留记录及既定恢复目录，完全恢复后移除该批次；所有记录移除后删除日志。无法确认的中断事务保留，不自动执行。原先被替换的目标文件及 DUPLICATE 不可恢复。日志不保存文件内容；同盘移动也需读取内容以计算哈希。
 
 ## 文件规则
 

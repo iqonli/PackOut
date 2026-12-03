@@ -1,4 +1,4 @@
-// PackOut 2.1.0 - native Windows file utility, C++17.
+// PackOut 2.2.0 - native Windows file utility, C++17.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define UNICODE
@@ -41,7 +41,7 @@ static const CLSID clsids[] = {
     {0xfce1b11a,0x5727,0x4b84,{0x91,0xdd,0x67,0x6e,0x5c,0xe0,0x21,0x03}}
 };
 static std::wstring clsidText(int index){wchar_t s[40]{};StringFromGUID2(clsids[index],s,40);return s;}
-enum class Mode { AutoDel, Copy, TakeOut };
+enum class Mode { AutoDel, Copy, TakeOut, PackIn };
 
 static std::wstring errorText(DWORD code) {
     LPWSTR raw = nullptr;
@@ -236,6 +236,7 @@ static DWORD requestMenuChange(bool install) {
 
 
 #include "PackOutEngine.h"
+#include "PackOutHistoryUI.h"
 
 // Explorer passes the entire selection to a local EXE COM server.
 struct ShellJob{Mode mode;std::vector<fs::path> paths;};
@@ -371,7 +372,7 @@ static std::wstring input() {
 static void prompt() { output(L">", 14); }
 static void settings() {
     for (;;) {
-        output(L"\nPackOut v2.1.0\n\n设置\n\n", 10);
+        output(L"\nPackOut v2.2.0\n\n设置\n\n", 10);
         output(L"1=安装右键菜单（所有用户）\n2=卸载右键菜单（所有用户）\n0=返回\n\n");
         prompt();
         std::wstring c = input();
@@ -387,17 +388,18 @@ static void settings() {
 static int interactive(bool forceNewConsole = false) {
     if (forceNewConsole) AllocConsole(); // dedicated window for automation/CLI
     if (!openConsole()) return 1;
-    SetConsoleTitleW(L"PackOut 2.1.0");
-    output(L"\nPackOut v2.1.0\nby IQ Online Studio, github.com/iqonli\n\n", 10);
+    SetConsoleTitleW(L"PackOut 2.2.0");
+    output(L"\nPackOut v2.2.0\nby IQ Online Studio, github.com/iqonli\n\n", 10);
     output(L"拆散指定文件夹，将内容移至上一级目录。\n\n");
     for (;;) {
-        output(L"1=AutoDel   移动内容，删除空文件夹\n"
+        output(L"0=退出\n1=AutoDel   移动内容，删除空文件夹\n"
                L"2=Copy    复制内容，保留源文件夹\n"
-               L"3=TakeOut 递归提取所有文件\n4=设置\n0=退出\n\n");
+               L"3=TakeOut 递归提取所有文件\n4=设置\n5=PackIn（撤销操作）\n\n");
         prompt();
         std::wstring c = input();
         if (c == L"0" || c.empty()) return 0;
         if (c == L"4") { settings(); continue; }
+        if (c == L"5") { packInWindow(); continue; }
         if (c != L"1" && c != L"2" && c != L"3") continue;
         Mode m=c==L"1"?Mode::AutoDel:c==L"2"?Mode::Copy:Mode::TakeOut;
         output(std::wstring(L"\nMODE=")+modeName(m)+L"\n");
@@ -417,6 +419,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
         else{std::wstring c=argv[1];
             if(c==L"--com"||_wcsicmp(c.c_str(),L"-Embedding")==0||_wcsicmp(c.c_str(),L"/Embedding")==0)code=comServer();
             else if(c==L"--console")code=interactive(true);
+            else if(c==L"--undo"||c==L"--packin")code=packInWindow();
             else if(c==L"--install"||c==L"--uninstall"){
                 bool install=c==L"--install";DWORD e=requestMenuChange(install);
                 if(e)MessageBoxW(nullptr,((install?std::wstring(L"无法安装右键菜单"):std::wstring(L"无法卸载右键菜单"))+L"\r\n\r\n错误 "+std::to_wstring(e)+L"\r\n"+errorText(e)).c_str(),L"PackOut",MB_OK|MB_ICONERROR);

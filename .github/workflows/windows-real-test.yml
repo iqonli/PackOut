@@ -5,6 +5,7 @@ on:
     paths:
       - 'PackOut2.cpp'
       - 'PackOutEngine.h'
+      - 'PackOutHistoryUI.h'
       - 'third_party/**'
       - 'tests/**'
       - '.github/workflows/windows-real-test.yml'

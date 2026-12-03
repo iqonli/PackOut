@@ -55,6 +55,7 @@ public static class GUI {
     [DllImport("user32.dll",EntryPoint="SendMessageW")] static extern IntPtr Send(IntPtr h,uint m,IntPtr wp,IntPtr lp);
     [StructLayout(LayoutKind.Sequential)]
     struct TVITEM {public uint mask;public IntPtr item;public uint state,stateMask;public IntPtr text;public int textMax,image,selectedImage,children;public IntPtr param;}
+    public static bool TreeAtTop(IntPtr tree){return Send(tree,0x110A,(IntPtr)5,IntPtr.Zero)==Send(tree,0x110A,IntPtr.Zero,IntPtr.Zero);}
     public static int TreeState(IntPtr tree,bool child=false){
         IntPtr item=Send(tree,0x110A,IntPtr.Zero,IntPtr.Zero);
         if(child)item=Send(tree,0x110A,(IntPtr)4,item);
@@ -532,6 +533,49 @@ try{
             Check (!(Test-Path -LiteralPath "$root\packin-force\force.txt")) 'force removes current source'
             Check (!(Test-Path -LiteralPath $log)) 'force success deletes completed record'
             Check ([GUI]::Close($h)) 'close forced PackIn'
+            EndProcess $p
+            $a=Join-Path $root 'packin-nested\A'
+            for($i=0;$i -lt 32;$i++){Put "$a\A\Sub\f$i.txt" "value$i"}
+            Put "$a\outer.txt" 'outer'
+            $move=Launch @('--autodel',$a);EndProcess $move
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Click $h (Id $h 302)
+            $detail=Window $p 'PackOut - PackIn 详细信息'
+            Check ([GUI]::TreeAtTop((Id $detail 104))) 'original tree starts at first root'
+            Check ([GUI]::TreeAtTop((Id $detail 105))) 'RESULT tree starts at first root'
+            Capture '21-packin-nested-top' $detail
+            Check ([GUI]::Close($detail)) 'close nested details'
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            TreeKey (Id $h 301) 32
+            Click $h (Id $h 303)
+            $confirm=Window $p 'PackOut - PackIn' 'CHECK'
+            UiPhysicalClick $confirm (UiFind $confirm 'CHECK' 'Pane')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (([IO.File]::ReadAllText("$root\packin-nested\A (PackIn)\A\Sub\f31.txt")) -eq 'value31') 'same-name PackIn restores original depth'
+            Check (([IO.File]::ReadAllText("$root\packin-nested\A (PackIn)\outer.txt")) -eq 'outer') 'same-name PackIn restores outer file'
+            Check (!(Test-Path -LiteralPath $log)) 'same-name batch removed after undo'
+            Check ([GUI]::Close($h)) 'close nested PackIn'
+            EndProcess $p
+            $a=Join-Path $root 'packin-clear\A';Put "$a\keep.txt" 'keep'
+            $move=Launch @('--autodel',$a);EndProcess $move
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Click $h (Id $h 304)
+            $confirm=Window $p 'PackOut - PackIn' '清除所有历史记录后'
+            Capture '22-packin-clear-confirm' $confirm
+            Check ([GUI]::Close($confirm)) 'close clear confirmation'
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (Test-Path -LiteralPath $log) 'cancel clear retains history'
+            Click $h (Id $h 304)
+            $confirm=Window $p 'PackOut - PackIn' '清除所有历史记录后'
+            UiPhysicalClick $confirm (UiFind $confirm '清除历史' 'Pane')
+            $h=Window $p 'PackOut - PackIn' '历史记录'
+            Check (!(Test-Path -LiteralPath $log)) 'clear deletes history'
+            Check (([IO.File]::ReadAllText("$root\packin-clear\keep.txt")) -eq 'keep') 'clear does not delete actual file'
+            Check (![GUI]::IsWindowEnabled((Id $h 304))) 'empty history disables clear'
+            Capture '23-packin-cleared' $h
+            Check ([GUI]::Close($h)) 'close cleared PackIn'
             EndProcess $p
         }finally{
             foreach($proc in @($p,$move)){if($proc -and !$proc.HasExited){Stop-Process -Id $proc.Id -Force;[void]$proc.WaitForExit(3000)}}

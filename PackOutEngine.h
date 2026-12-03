@@ -298,6 +298,7 @@ struct Progress {
     HWND wnd{},modeLabel{},current{},percent{},bar{},amount{},successLabel{},failureLabel{},summaryLabel{},duplicateLabel{},warningLabel{},reportBox{};
     Mode mode;U64 total=0,done=0,active=0,success=0,failed=0,duplicate=0,skipped=0,warnings=0;bool cancel=false,finished=false,scanning=true;
     std::wstring log;std::vector<fs::path> destinations;ULONGLONG lastUpdate=0;
+    fs::path sameNameRoot; // Only set while promoting a direct same-name child in AutoDel.
     HistoryStore* history=nullptr;HistoryOperation* histOp=nullptr;HistoryRoot* histRoot=nullptr;HistoryFile* histFile=nullptr;bool undoing=false;bool forceApproved=false;U64 forceSize=0,forceLo=0,forceHi=0;
     explicit Progress(Mode m):mode(m){}
     ~Progress(){if(IsWindow(wnd))DestroyWindow(wnd);}
@@ -580,25 +581,43 @@ static int dirChoice(const Node& n,const fs::path& target,Options& o,Progress& g
 }
 static void skipTree(const Node& n,Progress& g){if(!n.valid)return;if(n.dir()){for(auto& c:n.children)skipTree(c,g);}else {g.skip(n.path);if(g.histRoot){auto i=g.histRoot->files.find(normalizedKey(n.path));if(i!=g.histRoot->files.end()){i->second.state=L'K';g.history->save(*g.histOp,*g.histRoot,i->second);}}}}
 static bool protectedTarget(const fs::path& p,const std::vector<fs::path>& roots){for(auto& r:roots)if(beneath(p,r))return true;return false;}
+static bool allowedPackTarget(const Node& n,const fs::path& target,Mode mode,const Progress& g,const std::vector<fs::path>& roots){
+    if(beneath(target,n.path))return false;
+    for(auto& r:roots)if(beneath(target,r)){
+        if(mode!=Mode::AutoDel||g.sameNameRoot.empty()||normalizedKey(r)!=normalizedKey(g.sameNameRoot)||!beneath(n.path,r))return false;
+    }
+    return true;
+}
 static void packNode(const Node& n,fs::path target,Mode mode,Options& o,Progress& g,const std::vector<fs::path>& roots);
 static void packNodeImpl(const Node& n,fs::path target,Mode mode,Options& o,Progress& g,const std::vector<fs::path>& roots) {
     if(!n.valid||g.cancel)return;g.update(&n.path,true);if(g.cancel)return;
     if(g.history&&(beneath(g.history->path,n.path)||normalizedKey(target)==normalizedKey(g.history->path))){
         g.err(n.path,L"不能移动或覆盖正在使用的历史日志。");g.finishFile(n.weight);return;
     }
-    if(!safeParents(target)||!safeParents(n.path)||protectedTarget(target,roots)){g.err(n.path,L"目标位于选中的源文件夹内。");g.finishFile(n.weight);return;}
+    if(!safeParents(target)||!safeParents(n.path)||!allowedPackTarget(n,target,mode,g,roots)){g.err(n.path,L"目标位于选中的源文件夹内。");g.finishFile(n.weight);return;}
     DWORD a=attr(target);
     if(a==INVALID_FILE_ATTRIBUTES&&!missing(GetLastError())){g.err(target,errorText(GetLastError()));g.finishFile(n.weight);return;}
     if(n.dir()){
         if(a!=INVALID_FILE_ATTRIBUTES){
-            int c=dirChoice(n,target,o,g,(a&FILE_ATTRIBUTE_DIRECTORY)==0||(a&FILE_ATTRIBUTE_REPARSE_POINT)!=0);
+            bool promote=mode==Mode::AutoDel&&!g.sameNameRoot.empty()&&normalizedKey(target)==normalizedKey(n.path.parent_path())&&
+                (a&FILE_ATTRIBUTE_DIRECTORY)&&!(a&FILE_ATTRIBUTE_REPARSE_POINT);
+            int c=promote?0:dirChoice(n,target,o,g,(a&FILE_ATTRIBUTE_DIRECTORY)==0||(a&FILE_ATTRIBUTE_REPARSE_POINT)!=0);
             if(c<0)return;if(c==2){skipTree(n,g);g.finishFile(n.weight);return;}
             if(c==1){target=uniqueName(target.parent_path(),target.filename().wstring(),g,n.path,nullptr,true,true);if(target.empty()){g.finishFile(n.weight);return;}a=INVALID_FILE_ATTRIBUTES;}
         }
         bool created=a==INVALID_FILE_ATTRIBUTES;
         if(created&&!CreateDirectoryW(longPath(target).c_str(),nullptr)){g.err(target,errorText(GetLastError()));g.finishFile(n.weight);return;}
         if(attr(target)&FILE_ATTRIBUTE_REPARSE_POINT){g.err(target,L"目标是重解析点。");g.finishFile(n.weight);return;}
-        for(auto& c:n.children){if(g.cancel)break;packNode(c,target/c.path.filename(),mode,o,g,roots);}
+        // Process ordinary siblings first. A same-name descendant is moved
+        // into its parent only after the parent's original children have been handled.
+        const Node* deferred=nullptr;
+        for(auto& c:n.children){
+            if(g.cancel)break;
+            auto dest=target/c.path.filename();
+            if(!g.sameNameRoot.empty()&&normalizedKey(dest)==normalizedKey(n.path)){deferred=&c;continue;}
+            packNode(c,dest,mode,o,g,roots);
+        }
+        if(deferred&&!g.cancel)packNode(*deferred,target/deferred->path.filename(),mode,o,g,roots);
         if(created&&!g.cancel){
             DWORD flags=n.flags&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_READONLY|FILE_ATTRIBUTE_ARCHIVE|FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
             if(flags&&!SetFileAttributesW(longPath(target).c_str(),flags))g.warn(target,L"无法保留文件夹属性："+errorText(GetLastError()));
@@ -608,7 +627,11 @@ static void packNodeImpl(const Node& n,fs::path target,Mode mode,Options& o,Prog
     }
     bool replace=false;
     if(a!=INVALID_FILE_ATTRIBUTES){
-        bool mixed=(a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))!=0;int c=fileChoice(n,target,o,g,mixed);if(c<0)return;
+        // The promoted directory may still contain a failed or skipped original.
+        // Never replace or deduplicate an existing file in that directory.
+        bool mixed=(a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))!=0||
+            (!g.sameNameRoot.empty()&&beneath(target,g.sameNameRoot));
+        int c=fileChoice(n,target,o,g,mixed);if(c<0)return;
         if(c==3){g.skip(n.path);g.finishFile(n.weight);return;}
         if(c==2&&!mixed&&sameContent(n.path,target,g)){
             if(mode!=Mode::AutoDel||removeVerified(n.path,target,nullptr,g,true)){++g.duplicate;g.finishFile(n.weight);return;}
@@ -724,7 +747,29 @@ static int runBatch(std::vector<fs::path> raw,Mode mode,Options o={}) {
     g.start();
     if(mode==Mode::TakeOut){if(o.merge){std::vector<const Node*> all;for(auto& n:nodes)all.push_back(&n);takeGroup(all,true,o,g,roots.front(),roots.size());}else for(auto& n:nodes)takeGroup({&n},false,o,g);}
     else for(auto& n:nodes){
-        if(g.cancel)break;if(history)g.histRoot=&g.histOp->roots.at(normalizedKey(n.path));g.addDest(n.path.parent_path());for(auto& c:n.children){if(g.cancel)break;packNode(c,n.path.parent_path()/c.path.filename(),mode,o,g,roots);}
+        if(g.cancel)break;if(history)g.histRoot=&g.histOp->roots.at(normalizedKey(n.path));g.addDest(n.path.parent_path());
+        const Node* same=nullptr;
+        for(auto& c:n.children){
+            if(g.cancel)break;auto target=n.path.parent_path()/c.path.filename();
+            if(normalizedKey(target)==normalizedKey(n.path)){same=&c;continue;}
+            packNode(c,target,mode,o,g,roots);
+        }
+        if(same&&!g.cancel&&same->valid){
+            if(mode==Mode::AutoDel&&same->dir()){
+                g.sameNameRoot=n.path;packNode(*same,n.path,mode,o,g,roots);g.sameNameRoot.clear();
+            }else{
+                // Copy cannot put its output back into the source. A same-name
+                // file also cannot replace its containing directory.
+                int choice=same->dir()?dirChoice(*same,n.path,o,g,true):fileChoice(*same,n.path,o,g,true);
+                if(choice>=0){
+                    if(choice==(same->dir()?2:3)){skipTree(*same,g);g.finishFile(same->weight);}
+                    else{
+                        auto target=uniqueName(n.path.parent_path(),same->path.filename().wstring(),g,same->path,nullptr,true,same->dir());
+                        if(!target.empty())packNode(*same,target,mode,o,g,roots);else g.finishFile(same->weight);
+                    }
+                }
+            }
+        }
         if(mode==Mode::AutoDel&&!g.cancel&&!RemoveDirectoryW(longPath(n.path).c_str())&&GetLastError()!=ERROR_DIR_NOT_EMPTY)g.err(n.path,errorText(GetLastError()));
     }
     if(history){

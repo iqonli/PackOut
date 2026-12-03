@@ -140,6 +140,13 @@ struct PackInDetail {
             for(auto& b:l)SendMessageW(left,TVM_EXPAND,TVE_EXPAND,reinterpret_cast<LPARAM>(b.second->item));
             for(auto& b:rp)SendMessageW(right,TVM_EXPAND,TVE_EXPAND,reinterpret_cast<LPARAM>(b.second->item));
         }
+        // Expanding later nodes can scroll a TreeView. Explicitly restore
+        // both scroll positions to the first root after populating everything.
+        for(HWND tree:{left,right}){
+            auto first=SendMessageW(tree,TVM_GETNEXTITEM,TVGN_ROOT,0);
+            if(first)SendMessageW(tree,TVM_SELECTITEM,TVGN_FIRSTVISIBLE,first);
+            SendMessageW(tree,WM_HSCROLL,SB_LEFT,0);
+        }
         SendMessageW(left,WM_SETREDRAW,TRUE,0);SendMessageW(right,WM_SETREDRAW,TRUE,0);
         InvalidateRect(left,nullptr,TRUE);InvalidateRect(right,nullptr,TRUE);
     }
@@ -212,7 +219,7 @@ struct PackInDetail {
 };
 struct PackInWindow {
     struct Row{HistoryOperation* op=nullptr;HistoryRoot* root=nullptr;HTREEITEM item=nullptr;};
-    HistoryStore& store;HWND wnd{},tree{},summary{},details{},execute{};HIMAGELIST states=nullptr;WNDPROC originalTreeProc=nullptr;bool checkboxPressed=false;std::deque<Row> rows;PackInSelection selected;bool busy=false;
+    HistoryStore& store;HWND wnd{},tree{},summary{},details{},execute{},clear{};HIMAGELIST states=nullptr;WNDPROC originalTreeProc=nullptr;bool checkboxPressed=false;std::deque<Row> rows;PackInSelection selected;bool busy=false;
     explicit PackInWindow(HistoryStore& s):store(s){}
     ~PackInWindow(){if(IsWindow(wnd))DestroyWindow(wnd);if(states){using Fn=BOOL(WINAPI*)(HIMAGELIST);auto f=reinterpret_cast<Fn>(GetProcAddress(controlsModule(),"ImageList_Destroy"));if(f)f(states);}}
     static std::wstring shortName(const fs::path& p){auto s=p.filename().wstring();if(s.size()>28)s=s.substr(0,27)+L"…";return s;}
@@ -285,7 +292,7 @@ struct PackInWindow {
                 insert(*op,nullptr,TVI_ROOT,historyTime(op->ms)+L"  "+std::to_wstring(n)+L" 个文件夹");auto parent=rows.back().item;
                 for(auto& x:op->roots)if(!historyRootDone(x.second))insert(*op,&x.second,parent,shortName(x.second.source));}
         }
-        auto first=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_ROOT,0));if(first)SendMessageW(tree,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(first));EnableWindow(details,first!=nullptr);sync();
+        auto first=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_ROOT,0));if(first)SendMessageW(tree,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(first));EnableWindow(details,first!=nullptr);EnableWindow(clear,!store.operations.empty());sync();
     }
     void showDetails(){
         auto* row=itemRow(reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_CARET,0)));if(!row)return;
@@ -296,6 +303,14 @@ struct PackInWindow {
             d.content+=L"SUCCESS="+std::to_wstring(historyCount(r,L'S')+historyCount(r,L'U'))+L"  FAILED="+std::to_wstring(historyCount(r,L'F'))+L"  WARNING="+std::to_wstring(r.warnings)+L"  RESTORED="+std::to_wstring(historyCount(r,L'U'))+L"\r\n\r\n";
             for(auto& fv:r.files){auto& f=fv.second;d.content+=std::wstring(historyStatus(f.state))+L"  "+f.source.wstring()+L"\r\n";if(!f.dest.empty())d.content+=L"    → "+f.dest.wstring()+L"\r\n";if(!f.error.empty())d.content+=L"    "+f.error+L"\r\n";}d.content+=L"\r\n";
         }d.run(wnd);
+    }
+    void clearHistory(){
+        if(busy||store.operations.empty())return;
+        if(links(wnd,L"PackOut - PackIn",L"清除历史",L"清除所有历史记录后，将无法撤销这些操作。不会删除实际文件。",{L"清除历史"})!=0)return;
+        auto backup=std::move(store.operations);store.operations.clear();
+        try{store.compact();}
+        catch(...){store.operations=std::move(backup);centeredMessageBox(wnd,L"无法清除历史日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);return;}
+        reload();
     }
     void runSelected(){
         if(selected.empty()||busy)return;auto copy=selected;
@@ -328,6 +343,7 @@ struct PackInWindow {
             for(int i=0;i<3;i++)control(w,L"STATIC",i==0?L"SUCCESS":i==1?L"FAILED":L"WARNING",SS_CENTER,446+i*84,39,84,22);
             d->tree=control(w,WC_TREEVIEWW,L"",TVS_HASBUTTONS|TVS_LINESATROOT|TVS_SHOWSELALWAYS|TVS_NOHSCROLL|WS_TABSTOP,14,62,686,276,301,WS_EX_CLIENTEDGE);
             d->summary=control(w,L"STATIC",L"",0,14,349,686,22);
+            d->clear=control(w,L"BUTTON",L"清除历史",WS_TABSTOP,14,380,98,28,304);
             d->details=control(w,L"BUTTON",L"查看详情",WS_TABSTOP,490,380,98,28,302);
             d->execute=control(w,L"BUTTON",L"执行撤销",WS_TABSTOP|BS_DEFPUSHBUTTON,600,380,100,28,303);
             if(!d->tree)return -1;explorerTreeTheme(d->tree);if(!d->makeStates())return -1;d->reload();return 0;
@@ -337,7 +353,7 @@ struct PackInWindow {
             if(code==NM_CUSTOMDRAW)return d->draw(reinterpret_cast<NMTVCUSTOMDRAW*>(lp));
             if(code==NM_DBLCLK){d->showDetails();return 0;}
         }
-        if(m==WM_COMMAND){if(LOWORD(wp)==302)d->showDetails();else if(LOWORD(wp)==303)d->runSelected();return 0;}
+        if(m==WM_COMMAND){if(LOWORD(wp)==302)d->showDetails();else if(LOWORD(wp)==303)d->runSelected();else if(LOWORD(wp)==304)d->clearHistory();return 0;}
         if(m==WM_CLOSE){if(!d->busy)DestroyWindow(w);return 0;}
         return DefWindowProcW(w,m,wp,lp);
     }

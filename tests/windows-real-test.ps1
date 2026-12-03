@@ -27,6 +27,25 @@ try {
     Run @('--batch-autodel',$a,$b)
     Check (!(Test-Path -LiteralPath $a) -and !(Test-Path -LiteralPath $b)) 'both source folders removed'
     Check ((Get-Content "$root\move\Sub\n.txt" -Raw) -eq 'two') 'move preserves hierarchy'
+    $a=Join-Path $root 'nested\A'
+    Put "$a\A\one.txt" 'one';Put "$a\A\Sub\two.txt" 'two';Put "$a\outer.txt" 'outer';Put "$a\A\A\deep.txt" 'deep'
+    Run @('--autodel',$a)
+    Check ((Get-Content "$a\one.txt" -Raw) -eq 'one') 'same-name inner folder promoted'
+    Check ((Get-Content "$a\Sub\two.txt" -Raw) -eq 'two') 'nested subtree preserved'
+    Check ((Get-Content "$a\A\deep.txt" -Raw) -eq 'deep') 'triple nesting reduced by exactly one level'
+    Check ((Get-Content "$root\nested\outer.txt" -Raw) -eq 'outer') 'other outer children promoted'
+    Check (!(Test-Path "$a\A\one.txt") -and !(Test-Path "$a\A\A")) 'empty old levels removed'
+    $a=Join-Path $root 'nested-copy\A'
+    Put "$a\A\file.txt" 'copy'
+    Run @('--copy','--folder-conflict=merge',$a)
+    Check ((Get-Content "$root\nested-copy\A (1)\file.txt" -Raw) -eq 'copy') 'same-name Copy uses separate destination'
+    Check ((Get-Content "$a\A\file.txt" -Raw) -eq 'copy') 'same-name Copy leaves original'
+    $a=Join-Path $root 'nested-locked\A'
+    Put "$a\locked.txt" 'outer';Put "$a\A\locked.txt" 'inner'
+    $lock=[IO.File]::Open("$a\locked.txt",[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try{Run @('--autodel','--conflict=replace',"--report=$Output\nested-locked.txt",$a) 1}finally{$lock.Dispose()}
+    Check ((Get-Content "$a\locked.txt" -Raw) -eq 'outer') 'failed outer file never overwritten'
+    Check ((Get-Content "$a\locked (1).txt" -Raw) -eq 'inner') 'inner file preserved by rename'
     $a=Join-Path $root 'duplicate\A'
     Put "$a\same.txt" 'equal';Put "$root\duplicate\same.txt" 'equal';Put "$a\diff.txt" 'new';Put "$root\duplicate\diff.txt" 'old'
     Run @('--autodel','--conflict=dedup',$a)

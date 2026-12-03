@@ -44,7 +44,7 @@ static int executePackIn(HistoryStore& store,const PackInSelection& selected){
             }
             g.addDest(r.output);
             for(auto& fv:r.files){
-                if(g.cancel)break;auto& f=fv.second;if(f.state!=L'S')continue;g.histFile=&f;
+                if(g.cancel)break;auto& f=fv.second;if(f.state!=L'S')continue;g.histFile=&f;g.forceApproved=false;
                 auto rel=f.source.lexically_relative(r.source);auto target=r.output/rel;
                 size_t before=g.log.size();bool ok=false;
                 if(rel.empty()||rel.is_absolute()||!beneath(f.source,r.source)||!beneath(target,r.output)||!f.dest.is_absolute()||!beneath(f.dest,r.source.parent_path())||normalizedKey(f.dest)==normalizedKey(target)){
@@ -87,7 +87,7 @@ struct PackInDetail {
     void run(HWND owner){
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.PackIn.Detail";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
         RECT rect{0,0,uiScale(728),uiScale(392)};AdjustWindowRectEx(&rect,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
-        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn 详细信息",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,owner,nullptr,c.hInstance,this);
+        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut PackIn 详细信息",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,owner,nullptr,c.hInstance,this);
         if(!wnd)return;EnableWindow(owner,FALSE);SetForegroundWindow(wnd);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}EnableWindow(owner,TRUE);SetForegroundWindow(owner);
     }
 };
@@ -100,8 +100,8 @@ struct PackInWindow {
     bool makeStates(){
         using Create=HIMAGELIST(WINAPI*)(int,int,UINT,int,int);using Add=int(WINAPI*)(HIMAGELIST,HBITMAP,COLORREF);
         auto create=reinterpret_cast<Create>(GetProcAddress(controlsModule(),"ImageList_Create"));auto add=reinterpret_cast<Add>(GetProcAddress(controlsModule(),"ImageList_AddMasked"));
-        if(!create||!add)return false;int sz=uiScale(16);states=create(sz,sz,ILC_COLOR32|ILC_MASK,3,1);if(!states)return false;
-        HDC screen=GetDC(wnd),dc=CreateCompatibleDC(screen);HBITMAP b=CreateCompatibleBitmap(screen,sz,sz);auto old=SelectObject(dc,b);HBRUSH mask=CreateSolidBrush(RGB(255,0,255));
+        if(!create||!add)return false;int sz=uiScale(16);states=create(sz,sz,ILC_COLOR24|ILC_MASK,3,1);if(!states)return false;
+        HDC screen=GetDC(wnd),dc=CreateCompatibleDC(screen);BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=sz;bi.bmiHeader.biHeight=-sz;bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=24;bi.bmiHeader.biCompression=BI_RGB;void* pixels=nullptr;HBITMAP b=CreateDIBSection(screen,&bi,DIB_RGB_COLORS,&pixels,nullptr,0);if(!dc||!b){if(b)DeleteObject(b);if(dc)DeleteDC(dc);ReleaseDC(wnd,screen);return false;}auto old=SelectObject(dc,b);HBRUSH mask=CreateSolidBrush(RGB(255,0,255));
         for(int i=0;i<3;++i){RECT rc{0,0,sz,sz};FillRect(dc,&rc,mask);InflateRect(&rc,-1,-1);DrawFrameControl(dc,&rc,DFC_BUTTON,i==2?(DFCS_BUTTON3STATE|DFCS_CHECKED):DFCS_BUTTONCHECK|(i?DFCS_CHECKED:0));if(add(states,b,RGB(255,0,255))<0){SelectObject(dc,old);DeleteObject(mask);DeleteObject(b);DeleteDC(dc);ReleaseDC(wnd,screen);return false;}}
         SelectObject(dc,old);DeleteObject(mask);DeleteObject(b);DeleteDC(dc);ReleaseDC(wnd,screen);SendMessageW(tree,TVM_SETIMAGELIST,TVSIL_STATE,reinterpret_cast<LPARAM>(states));return true;
     }
@@ -150,10 +150,10 @@ struct PackInWindow {
     }
     void runSelected(){
         if(selected.empty()||busy)return;auto copy=selected;
-        if(links(wnd,L"PackOut - PackIn",L"执行撤销",getText(summary)+L"\r\n恢复到各原父目录中的新 PackIn 文件夹。",{L"执行撤销"})!=0)return;
+        if(links(wnd,L"PackOut PackIn",L"执行撤销",getText(summary)+L"\r\n恢复到各原父目录中的新 PackIn 文件夹。",{L"执行撤销"})!=0)return;
         busy=true;ShowWindow(wnd,SW_HIDE);
         try{executePackIn(store,copy);reload();}
-        catch(...){MessageBoxW(wnd,L"历史日志或恢复操作失败。未确认的文件不会自动再次移动，请检查文件和日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);DestroyWindow(wnd);return;}
+        catch(...){MessageBoxW(wnd,L"历史日志或恢复操作失败。未确认的文件不会自动再次移动，请检查文件和日志。",L"PackOut PackIn",MB_OK|MB_ICONERROR);DestroyWindow(wnd);return;}
         busy=false;sync();ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);
     }
     LRESULT draw(NMTVCUSTOMDRAW* n){
@@ -197,11 +197,11 @@ struct PackInWindow {
     int run(){
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.PackIn";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
         RECT r{0,0,uiScale(714),uiScale(420)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
-        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
+        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut PackIn",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
         if(!wnd)return 1;SetForegroundWindow(wnd);SetFocus(tree);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;
     }
 };
 static int packInWindow(){
     try{HistoryStore history;PackInWindow ui(history);return ui.run();}
-    catch(...){MessageBoxW(nullptr,L"无法读取历史日志，或另一个 PackOut 正在使用日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);return 1;}
+    catch(...){MessageBoxW(nullptr,L"无法读取历史日志，或另一个 PackOut 正在使用日志。",L"PackOut PackIn",MB_OK|MB_ICONERROR);return 1;}
 }

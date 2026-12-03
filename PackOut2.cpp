@@ -184,7 +184,7 @@ static DWORD updateMachineMenu(bool install) {
     if(rc!=ERROR_SUCCESS)return static_cast<DWORD>(rc);
     DWORD error=ERROR_SUCCESS;
     const wchar_t* names[]={AUTODEL_KEY,COPY_KEY,TAKEOUT_KEY};
-    const wchar_t* labels[]={L"PackOut - AutoDel 自动删除原文件夹",L"PackOut - Copy 仅复制",L"PackOut (TakeOut) - 递归提取所有文件到新文件夹"};
+    const wchar_t* labels[]={L"PackOut AutoDel 自动删除原文件夹",L"PackOut Copy 仅复制",L"PackOut (TakeOut) 递归提取所有文件到新文件夹"};
     if(install){
         auto exe=exePath();error=exe.empty()?ERROR_FILE_NOT_FOUND:registerServer(true,exe,KEY_WOW64_64KEY);
         if(!error)error=registerServer(true,exe,KEY_WOW64_32KEY);
@@ -372,7 +372,7 @@ static std::wstring input() {
 static void prompt() { output(L">", 14); }
 static void settings() {
     for (;;) {
-        output(L"\nPackOut v2.2.0\n\n设置\n\n", 10);
+        output(L"PackOut v2.2.0\n\n设置\n\n", 10);
         output(L"1=安装右键菜单（所有用户）\n2=卸载右键菜单（所有用户）\n0=返回\n\n");
         prompt();
         std::wstring c = input();
@@ -389,17 +389,22 @@ static int interactive(bool forceNewConsole = false) {
     if (forceNewConsole) AllocConsole(); // dedicated window for automation/CLI
     if (!openConsole()) return 1;
     SetConsoleTitleW(L"PackOut 2.2.0");
-    output(L"\nPackOut v2.2.0\nby IQ Online Studio, github.com/iqonli\n\n", 10);
+    output(L"PackOut v2.2.0\n", 10);
+    output(L"by IQ Online Studio, github.com/iqonli\n\n");
     output(L"拆散指定文件夹，将内容移至上一级目录。\n\n");
     for (;;) {
-        output(L"0=退出\n1=AutoDel   移动内容，删除空文件夹\n"
-               L"2=Copy    复制内容，保留源文件夹\n"
-               L"3=TakeOut 递归提取所有文件\n4=设置\n5=PackIn（撤销操作）\n\n");
+        output(L"0=退出\n1=AutoDel 移动内容，删除空文件夹\n"
+               L"2=Copy 复制内容，保留源文件夹\n"
+               L"3=TakeOut 递归提取所有文件\n4=撤销操作\n5=设置\n\n");
         prompt();
         std::wstring c = input();
         if (c == L"0" || c.empty()) return 0;
-        if (c == L"4") { settings(); continue; }
-        if (c == L"5") { packInWindow(); continue; }
+        if (c == L"4") {
+            auto path=exePath();
+            if(path.empty()||reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",path.c_str(),L"--undo",nullptr,SW_SHOWNORMAL))<=32)showError(L"无法打开撤销操作",L"无法启动 PackIn。");
+            continue;
+        }
+        if (c == L"5") { settings(); continue; }
         if (c != L"1" && c != L"2" && c != L"3") continue;
         Mode m=c==L"1"?Mode::AutoDel:c==L"2"?Mode::Copy:Mode::TakeOut;
         output(std::wstring(L"\nMODE=")+modeName(m)+L"\n");

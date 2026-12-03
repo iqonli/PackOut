@@ -204,10 +204,10 @@ try{
         Put "$a\Music\Album\01.flac" 'same';Put "$b\duplicate.flac" 'same'
         Put "$b\Pictures\tag\01.png" 'distinct'
         $p=Launch @('--batch-takeout',$a,$b)
-        $h=Window $p 'PackOut - TakeOut' '将所有文件夹合并Take'
+        $h=Window $p 'PackOut TakeOut' '将所有文件夹合并Take'
         Capture '04-takeout-multi' $h
         UiClick $h '将所有文件夹合并Take'
-        $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
+        $h=Window $p 'PackOut TakeOut' '原文件名，有同名文件时重命名'
         Capture '05-takeout-naming' $h
         DumpUi $h
         UiCheck $h '若文件完全相同，仅保留第一个，其他跳过'
@@ -231,11 +231,11 @@ try{
         $a=Join-Path $root 'pattern\A'
         Put "$a\Music.flac" 'first';Put "$a\Music\Music.flac" 'second'
         $p=Launch @('--takeout',$a)
-        $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
+        $h=Window $p 'PackOut TakeOut' '原文件名，有同名文件时重命名'
         UiClick $h '原文件名，有较深层同名文件时重命名到“相对路径/文件名”'
         $h=Window $p '重命名' '设置路径分隔符'
         Click $h (Id $h 11)
-        $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
+        $h=Window $p 'PackOut TakeOut' '原文件名，有同名文件时重命名'
         UiClick $h '原文件名，有同名文件时重命名'
         $h=Window $p '重命名' '设置重命名内容'
         Check (([GUI]::GetDlgItem($h,2)) -eq [IntPtr]::Zero) 'rename settings has no Cancel button'
@@ -300,7 +300,7 @@ try{
     Case 'Close TakeOut command-link window without Cancel button' {
         $a=Join-Path $root 'close\A';Put "$a\one.txt" 'one'
         $p=Launch @('--takeout',$a)
-        $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
+        $h=Window $p 'PackOut TakeOut' '原文件名，有同名文件时重命名'
         Check (@(UiElements $h | Where-Object { $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $_.Current.Name -in @('取消','Cancel') }).Count -eq 0) 'no Cancel button in command-link dialog'
         Check ([GUI]::Close($h)) 'close naming via titlebar'
         EndProcess $p 2
@@ -310,7 +310,7 @@ try{
         foreach($kind in @('原文件名，有同名文件时重命名','相对路径/文件名')){
             $a=Join-Path $root ('close-settings\A'+[guid]::NewGuid().ToString('N'));Put "$a\one.txt" 'one'
             $p=Launch @('--takeout',$a)
-            $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
+            $h=Window $p 'PackOut TakeOut' '原文件名，有同名文件时重命名'
             UiClick $h $kind
             $h=Window $p '重命名'
             Check (([GUI]::GetDlgItem($h,2)) -eq [IntPtr]::Zero) 'no Cancel button in editable dialog'
@@ -336,7 +336,7 @@ try{
             Check ((Get-Content -LiteralPath $log -Raw) -match '(?m)^B "([0-9]{13})-') 'Unix millisecond timestamp'
             Check ([IO.File]::Exists("$root\packin\01 (1).flac")) 'history tracks renamed target'
             $p=Launch @('--undo')
-            $h=Window $p 'PackOut - PackIn' '历史记录'
+            $h=Window $p 'PackOut PackIn' '历史记录'
             $tree=Id $h 301
             function TreeKey([IntPtr]$tree,[int]$key){
                 Check ([GUI]::PostMessage($tree,0x100,[IntPtr]$key,[IntPtr]::Zero)) "tree key $key"
@@ -351,16 +351,16 @@ try{
             [void](FindChild $h '已选择 1 个文件夹，共 2 个待恢复文件')
             Capture '15-packin-partial-selection' $h
             Click $h (Id $h 302)
-            $detail=Window $p 'PackOut - PackIn 详细信息'
+            $detail=Window $p 'PackOut PackIn 详细信息'
             [void](FindChild $detail '01 (1).flac')
             Capture '16-packin-detail' $detail
             Check ([GUI]::Close($detail)) 'close details'
-            $h=Window $p 'PackOut - PackIn' '历史记录'
+            $h=Window $p 'PackOut PackIn' '历史记录'
             Click $h (Id $h 303)
-            $confirm=Window $p 'PackOut - PackIn' '恢复到各原父目录'
+            $confirm=Window $p 'PackOut PackIn' '恢复到各原父目录'
             Capture '17-packin-confirm' $confirm
             UiPhysicalClick $confirm (UiFind $confirm '执行撤销' 'Pane')
-            $h=Window $p 'PackOut - PackIn' '历史记录'
+            $h=Window $p 'PackOut PackIn' '历史记录'
             Check ([IO.File]::Exists("$root\packin\Music (PackIn) (1)\01.flac")) 'restore original name and unique directory'
             Check (([IO.File]::ReadAllText("$root\packin\Music (PackIn) (1)\Album\02.flac")) -eq 'nested audio') 'restore original hierarchy'
             Check (([IO.File]::ReadAllText("$root\packin\01.flac")) -eq 'old audio') 'existing destination untouched'
@@ -372,27 +372,48 @@ try{
             TreeKey $tree 32
             [void](FindChild $h '已选择 1 个文件夹，共 1 个待恢复文件')
             Click $h (Id $h 303)
-            $confirm=Window $p 'PackOut - PackIn' '恢复到各原父目录'
+            $confirm=Window $p 'PackOut PackIn' '恢复到各原父目录'
             UiPhysicalClick $confirm (UiFind $confirm '执行撤销' 'Pane')
+            $modified=Window $p 'PackOut PackIn' '文件已修改'
+            Capture '19-packin-modified-file-prompt' $modified
+            UiPhysicalClick $modified (UiFind $modified '跳过该文件' 'Pane')
             $report=Window $p 'PackOut' '详细信息'
             [void](FindChild $report 'FAILED=1')
             Capture '19-packin-modified-file-report' $report
             Click $report (Id $report 8)
-            $h=Window $p 'PackOut - PackIn' '历史记录'
+            $h=Window $p 'PackOut PackIn' '历史记录'
             Check (([IO.File]::ReadAllText("$root\packin\video.mp4")) -eq 'changed video') 'changed file not moved'
             Check (Test-Path -LiteralPath $log) 'failed undo retains log'
             Put "$root\packin\video.mp4" 'original video'
             TreeKey (Id $h 301) 32
             Click $h (Id $h 303)
-            $confirm=Window $p 'PackOut - PackIn' '恢复到各原父目录'
+            $confirm=Window $p 'PackOut PackIn' '恢复到各原父目录'
             UiPhysicalClick $confirm (UiFind $confirm '执行撤销' 'Pane')
-            $h=Window $p 'PackOut - PackIn' '历史记录'
+            $h=Window $p 'PackOut PackIn' '历史记录'
             Check (([IO.File]::ReadAllText("$root\packin\Videos (PackIn)\video.mp4")) -eq 'original video') 'retry uses previous restore directory'
             Check (!(Test-Path -LiteralPath "$root\packin\Videos (PackIn) (1)")) 'retry does not create another directory'
             Check (!(Test-Path -LiteralPath "$root\packin\video.mp4")) 'successful undo moves rather than copies'
             Check (!(Test-Path -LiteralPath $log)) 'fully restored batch deletes last history.log'
             Capture '20-packin-empty' $h
             Check ([GUI]::Close($h)) 'close PackIn'
+            EndProcess $p
+            # A new independent operation verifies the force branch with changed bytes.
+            $a=Join-Path $root 'packin-force\Force';Put "$a\force.txt" 'before'
+            $move=Launch @('--autodel',$a);EndProcess $move
+            Put "$root\packin-force\force.txt" 'after'
+            $p=Launch @('--undo')
+            $h=Window $p 'PackOut PackIn' '历史记录'
+            TreeKey (Id $h 301) 32
+            Click $h (Id $h 303)
+            $confirm=Window $p 'PackOut PackIn' '恢复到各原父目录'
+            UiPhysicalClick $confirm (UiFind $confirm '执行撤销' 'Pane')
+            $modified=Window $p 'PackOut PackIn' '文件已修改'
+            UiPhysicalClick $modified (UiFind $modified '强制继续' 'Pane')
+            $h=Window $p 'PackOut PackIn' '历史记录'
+            Check (([IO.File]::ReadAllText("$root\packin-force\Force (PackIn)\force.txt")) -eq 'after') 'force moves current modified bytes'
+            Check (!(Test-Path -LiteralPath "$root\packin-force\force.txt")) 'force removes current source'
+            Check (!(Test-Path -LiteralPath $log)) 'force success deletes completed record'
+            Check ([GUI]::Close($h)) 'close forced PackIn'
             EndProcess $p
         }finally{
             foreach($proc in @($p,$move)){if($proc -and !$proc.HasExited){Stop-Process -Id $proc.Id -Force;[void]$proc.WaitForExit(3000)}}

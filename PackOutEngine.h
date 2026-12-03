@@ -198,9 +198,9 @@ static void saveTakeSettings(const Options& o){
 static bool takeOptions(Options& o,size_t count) {
     if(o.configured)return true;
     loadTakeSettings(o);
-    if(count>1){int a=links(nullptr,L"PackOut - TakeOut",L"已选择 "+std::to_wstring(count)+L" 个文件夹",L"",{L"为每个文件夹分别处理",L"将所有文件夹合并Take"});if(a<0)return false;o.merge=a==1;}
+    if(count>1){int a=links(nullptr,L"PackOut TakeOut",L"已选择 "+std::to_wstring(count)+L" 个文件夹",L"",{L"为每个文件夹分别处理",L"将所有文件夹合并Take"});if(a<0)return false;o.merge=a==1;}
     for(;;){
-        int a=links(nullptr,L"PackOut - TakeOut",L"重命名每个文件到",L"",{L"原文件名，有同名文件时重命名",L"原文件名，有较深层同名文件时重命名到“相对路径/文件名”",L"相对路径/文件名"},L"若文件完全相同，仅保留第一个，其他跳过",&o.dedup);
+        int a=links(nullptr,L"PackOut TakeOut",L"重命名每个文件到",L"",{L"原文件名，有同名文件时重命名",L"原文件名，有较深层同名文件时重命名到“相对路径/文件名”",L"相对路径/文件名"},L"若文件完全相同，仅保留第一个，其他跳过",&o.dedup);
         if(a<0)return false;o.naming=a;InputDialog d;int r=d.run(a==0,a==0?o.pattern:o.sep);if(r==1){saveTakeSettings(o);return true;}if(r<0)return false;
     }
 }
@@ -297,7 +297,7 @@ struct Progress {
     HWND wnd{},modeLabel{},current{},percent{},bar{},amount{},successLabel{},failureLabel{},summaryLabel{},duplicateLabel{},warningLabel{},reportBox{};
     Mode mode;U64 total=0,done=0,active=0,success=0,failed=0,duplicate=0,skipped=0,warnings=0;bool cancel=false,finished=false,scanning=true;
     std::wstring log;std::vector<fs::path> destinations;ULONGLONG lastUpdate=0;
-    HistoryStore* history=nullptr;HistoryOperation* histOp=nullptr;HistoryRoot* histRoot=nullptr;HistoryFile* histFile=nullptr;bool undoing=false;
+    HistoryStore* history=nullptr;HistoryOperation* histOp=nullptr;HistoryRoot* histRoot=nullptr;HistoryFile* histFile=nullptr;bool undoing=false;bool forceApproved=false;U64 forceSize=0,forceLo=0,forceHi=0;
     explicit Progress(Mode m):mode(m){}
     ~Progress(){if(IsWindow(wnd))DestroyWindow(wnd);}
     void clipboard() {
@@ -443,7 +443,14 @@ static bool historyBeforeMove(HANDLE source,const fs::path& target,Progress& g) 
     auto& f=*g.histFile;Hash hash{};
     if(!hashFile(source,hash,g)){if(!g.cancel)g.err(f.source,L"无法读取文件校验值。");return false;}
     if(g.undoing){
-        if(hash.size!=f.size||hash.lo!=f.lo||hash.hi!=f.hi){g.err(f.dest,L"文件内容已更改，已保留。");return false;}
+        if(hash.size!=f.size||hash.lo!=f.lo||hash.hi!=f.hi){
+            if(!g.forceApproved||g.forceSize!=hash.size||g.forceLo!=hash.lo||g.forceHi!=hash.hi){
+                int choice=links(g.wnd,L"PackOut PackIn",L"文件已修改，是否强制继续？",f.dest.wstring(),{L"强制继续",L"跳过该文件"},nullptr,nullptr,1);
+                if(choice<0){g.cancel=true;return false;}
+                if(choice!=0){g.err(f.dest,L"文件已修改，已跳过。");return false;}
+                g.forceApproved=true;g.forceSize=hash.size;g.forceLo=hash.lo;g.forceHi=hash.hi;
+            }
+        }
         f.state=L'Q';
     }else{f.size=hash.size;f.lo=hash.lo;f.hi=hash.hi;f.dest=target;f.state=L'P';}
     g.history->save(*g.histOp,*g.histRoot,f);return !g.cancel;

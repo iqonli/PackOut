@@ -67,45 +67,99 @@ static bool otherHistoryNeeds(const HistoryStore& store,const HistoryFile& f){
         auto& x=fv.second;if(&x!=&f&&(x.state==L'S'||x.state==L'P'||x.state==L'Q')&&!x.dest.empty()&&normalizedKey(x.dest)==normalizedKey(f.dest))return true;
     }return false;
 }
+static void packInRenameError(Progress& g,const fs::path& from,const fs::path& to){
+    links(g.wnd,L"恢复失败",L"恢复"+from.wstring()+L"到"+to.wstring()+L"失败。",L"",{L"行"});
+    g.err(from,L"无法恢复目录名称。");
+}
 static void finalizePackIn(HistoryStore& store,HistoryOperation& o,HistoryRoot& r,Progress& g){
     if(!historyNeedsFinalize(r)||g.cancel)return;
-    // Consent to delete is durable; a restart resumes pending deletes without a new prompt.
+
+    // A rename may have completed even if its final journal append was interrupted.
+    if(r.renamePending){
+        if(normalizedKey(r.output)==normalizedKey(r.source)){
+            if(verifySnapshot(r,g)){r.finalized=true;store.save(o,r);}
+            else if(!g.cancel)g.err(r.output,L"已恢复目录无法验证。");
+            return;
+        }
+        DWORD existing=attr(r.output);
+        if(existing==INVALID_FILE_ATTRIBUTES&&missing(GetLastError())){
+            auto old=r.output;r.output=r.source;
+            if(!verifySnapshot(r,g)){r.output=old;if(!g.cancel)packInRenameError(g,old,r.source);return;}
+            store.save(o,r);r.finalized=true;store.save(o,r);g.addDest(r.output);return;
+        }
+    }
     if(!r.cleanup){
         bool equal=verifySnapshot(r,g);if(g.cancel)return;
         if(equal){
-            int choice=links(g.wnd,L"恭喜",L"恭喜你！“"+r.output.filename().wstring()+L"”与原目录完全一致。",L"",{L"什么也不做",L"删除PackOut的文件"});
+            int choice=links(g.wnd,L"恭喜",L"恭喜你！“"+r.output.filename().wstring()+L"”与原目录完全一致。",
+                L"",{L"什么也不做",L"删除PackOut的文件，并恢复目录名称"});
             if(choice==1){r.cleanup=true;store.save(o,r);}
         }
         if(!r.cleanup){r.finalized=true;store.save(o,r);return;}
     }
-    // Never delete a PackOut copy if the restored tree has changed since consent.
     if(!verifySnapshot(r,g)){
         if(!g.cancel)g.err(r.output,L"恢复目录已变化，未删除PackOut文件。");
         return;
     }
+
+    // Include cleanup comparisons in the existing PackIn byte progress.
+    U64 remaining=0;for(const auto& fv:r.files)if(!fv.second.cleaned)remaining+=fv.second.size;
+    g.total+=remaining;g.cleaning=true;SetWindowTextW(g.modeLabel,L"MODE=PackIn Cleanup");g.update(&r.output,true);
     for(auto& fv:r.files){
-        if(g.cancel)return;
+        if(g.cancel){g.cleaning=false;return;}
         auto& f=fv.second;if(f.cleaned)continue;
+        g.update(&f.dest,true);
         auto target=r.output/f.source.lexically_relative(r.source);
         if(f.state!=L'U'||f.dest.empty()||!f.dest.is_absolute()||
            !beneath(f.dest,r.source.parent_path())||!beneath(target,r.output)||
            otherHistoryNeeds(store,f)||!noExtraStreams(target)){
-            g.err(f.dest,L"无法确认PackOut文件可安全删除，已保留。");continue;
+            g.err(f.dest,L"无法确认PackOut文件可安全删除，已保留。");
+        }else{
+            DWORD a=attr(f.dest);
+            if(a==INVALID_FILE_ATTRIBUTES&&missing(GetLastError())){
+                // A deletion may have completed just before the previous process stopped.
+                f.cleaned=true;store.save(o,r,f);
+            }else if(removeVerified(f.dest,target,nullptr,g,true)){
+                f.cleaned=true;store.save(o,r,f);
+            }else if(!g.cancel)g.err(f.dest,L"无法确认PackOut文件可安全删除，已保留。");
         }
-        DWORD a=attr(f.dest);
-        if(a==INVALID_FILE_ATTRIBUTES&&missing(GetLastError())){
-            // A previous process may have deleted the file before it could journal success.
-            f.cleaned=true;store.save(o,r,f);continue;
-        }
-        if(!removeVerified(f.dest,target,nullptr,g,true)){
-            if(!g.cancel)g.err(f.dest,L"无法确认PackOut文件可安全删除，已保留。");
-            continue;
-        }
-        f.cleaned=true;store.save(o,r,f);
+        if(!g.cancel)g.finishFile(f.size);
     }
-    if(g.cancel)return;
+    g.cleaning=false;if(g.cancel)return;
     for(const auto& fv:r.files)if(!fv.second.cleaned)return;
-    r.finalized=true;store.save(o,r);
+
+    // Delete empty output directories only if AutoDel explicitly journaled their creation.
+    std::vector<fs::path> dirs(r.resultDirectories.begin(),r.resultDirectories.end());
+    std::sort(dirs.begin(),dirs.end(),[](const fs::path& a,const fs::path& b){
+        auto depth=[](const fs::path& p){return std::distance(p.begin(),p.end());};
+        if(depth(a)!=depth(b))return depth(a)>depth(b);
+        return a.wstring()>b.wstring();
+    });
+    for(const auto& dir:dirs){
+        if(g.cancel)return;g.update(&dir,true);
+        if(!safeParents(dir)||!beneath(dir,r.source.parent_path())||
+           normalizedKey(dir)==normalizedKey(r.source.parent_path())){
+            g.err(dir,L"无法安全清理PackOut目录。");return;
+        }
+        DWORD a=attr(dir);
+        if(a==INVALID_FILE_ATTRIBUTES&&missing(GetLastError()))continue;
+        if(a==INVALID_FILE_ATTRIBUTES||!(a&FILE_ATTRIBUTE_DIRECTORY)||(a&FILE_ATTRIBUTE_REPARSE_POINT)||
+           !RemoveDirectoryW(longPath(dir).c_str())){
+            g.err(dir,L"PackOut目录未清空或无法删除。");return;
+        }
+    }
+
+    // Rename only after all recorded PackOut files and newly created empty directories are gone.
+    if(!r.renamePending){r.renamePending=true;store.save(o,r);}
+    const auto old=r.output;
+    DWORD existing=attr(r.source);
+    if(existing!=INVALID_FILE_ATTRIBUTES||!missing(GetLastError())||
+       !safeParents(old)||!safeParents(r.source)||
+       !MoveFileExW(longPath(old).c_str(),longPath(r.source).c_str(),MOVEFILE_WRITE_THROUGH)){
+        if(!g.cancel)packInRenameError(g,old,r.source);
+        return;
+    }
+    r.output=r.source;store.save(o,r);r.finalized=true;store.save(o,r);g.addDest(r.output);
 }
 using PackInSelection=std::set<std::pair<std::wstring,std::wstring>>;
 static int executePackIn(HistoryStore& store,const PackInSelection& selected){
@@ -312,7 +366,7 @@ struct PackInDetail {
 };
 struct PackInWindow {
     struct Row{HistoryOperation* op=nullptr;HistoryRoot* root=nullptr;HTREEITEM item=nullptr;};
-    HistoryStore& store;HWND wnd{},tree{},summary{},details{},execute{},clear{};HIMAGELIST states=nullptr;WNDPROC originalTreeProc=nullptr;bool checkboxPressed=false;std::deque<Row> rows;PackInSelection selected;bool busy=false;
+    HistoryStore& store;HWND wnd{},tree{},summary{},details{},execute{},clear{};HIMAGELIST states=nullptr;WNDPROC originalTreeProc=nullptr;bool checkboxPressed=false;std::deque<Row> rows;PackInSelection selected;bool busy=false,idleReady=false;
     explicit PackInWindow(HistoryStore& s):store(s){}
     ~PackInWindow(){if(IsWindow(wnd))DestroyWindow(wnd);if(states){using Fn=BOOL(WINAPI*)(HIMAGELIST);auto f=reinterpret_cast<Fn>(GetProcAddress(controlsModule(),"ImageList_Destroy"));if(f)f(states);}}
     static std::wstring shortName(const fs::path& p){auto s=p.filename().wstring();if(s.size()>28)s=s.substr(0,27)+L"…";return s;}
@@ -384,7 +438,8 @@ struct PackInWindow {
         rows.push_back({&op,r,nullptr});auto& row=rows.back();TVINSERTSTRUCTW v{};v.hParent=parent;v.hInsertAfter=TVI_LAST;v.item.mask=TVIF_TEXT|TVIF_PARAM|TVIF_STATE;v.item.pszText=const_cast<wchar_t*>(label.c_str());v.item.lParam=reinterpret_cast<LPARAM>(&row);v.item.stateMask=TVIS_STATEIMAGEMASK;v.item.state=INDEXTOSTATEIMAGEMASK(1);
         row.item=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_INSERTITEMW,0,reinterpret_cast<LPARAM>(&v)));
     }
-    void reload(){
+    void reload(bool preserve=false){
+        auto saved=preserve?selected:PackInSelection{};
         SendMessageW(tree,TVM_DELETEITEM,0,reinterpret_cast<LPARAM>(TVI_ROOT));rows.clear();selected.clear();
         std::vector<HistoryOperation*> ops;for(auto& x:store.operations)ops.push_back(&x.second);std::sort(ops.begin(),ops.end(),[](auto a,auto b){return std::tie(a->ms,a->id)>std::tie(b->ms,b->id);});
         for(auto* op:ops){
@@ -393,7 +448,17 @@ struct PackInWindow {
                 insert(*op,nullptr,TVI_ROOT,historyTime(op->ms)+L"  "+std::to_wstring(n)+L" 个文件夹");auto parent=rows.back().item;
                 for(auto& x:op->roots)if(!historyRootDone(x.second))insert(*op,&x.second,parent,shortName(x.second.source));}
         }
-        auto first=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_ROOT,0));if(first)SendMessageW(tree,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(first));EnableWindow(details,first!=nullptr);sync();
+        auto first=reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_ROOT,0));if(first)SendMessageW(tree,TVM_SELECTITEM,TVGN_CARET,reinterpret_cast<LPARAM>(first));EnableWindow(details,first!=nullptr);
+        for(const auto& k:saved){
+            auto oi=store.operations.find(k.first);
+            if(oi!=store.operations.end()&&oi->second.roots.count(k.second))selected.insert(k);
+        }
+        sync();
+    }
+    void refreshIdle(){
+        if(busy||!idleReady)return;
+        try{store.acquire();store.release();reload(true);}
+        catch(...){store.release();}
     }
     void showDetails(){
         auto* row=itemRow(reinterpret_cast<HTREEITEM>(SendMessageW(tree,TVM_GETNEXTITEM,TVGN_CARET,0)));if(!row)return;
@@ -407,23 +472,35 @@ struct PackInWindow {
     }
     void clearHistory(){
         if(busy||selected.empty())return;
-        if(links(wnd,L"PackOut - PackIn",L"清除历史",L"",{L"CHECK"})!=0)return;
-        auto backup=store.operations;
-        for(const auto& k:selected){
-            auto o=store.operations.find(k.first);if(o==store.operations.end())continue;
-            o->second.roots.erase(k.second);
-            if(o->second.roots.empty())store.operations.erase(o);
+        auto checked=selected;busy=true;
+        int approved=links(wnd,L"PackOut - PackIn",L"清除历史",L"",{L"CHECK"});
+        if(approved!=0){busy=false;return;}
+        try{
+            store.acquire();
+            for(const auto& k:checked){
+                auto o=store.operations.find(k.first);if(o==store.operations.end())continue;
+                o->second.roots.erase(k.second);
+                if(o->second.roots.empty())store.operations.erase(o);
+            }
+            store.compact();store.release();reload();
+        }catch(...){
+            store.release();
+            centeredMessageBox(wnd,L"无法清除历史日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);
         }
-        try{store.compact();}
-        catch(...){store.operations=std::move(backup);centeredMessageBox(wnd,L"无法清除历史日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);return;}
-        reload();
+        busy=false;sync();
     }
     void runSelected(){
-        if(selected.empty()||busy)return;auto copy=selected;
-        if(links(wnd,L"PackOut - PackIn",L"执行撤销",L"",{L"CHECK"})!=0)return;
-        busy=true;ShowWindow(wnd,SW_HIDE);
-        try{executePackIn(store,copy);reload();}
-        catch(...){centeredMessageBox(wnd,L"历史日志或恢复操作失败。未确认的文件不会自动再次移动，请检查文件和日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);DestroyWindow(wnd);return;}
+        if(selected.empty()||busy)return;
+        auto copy=selected;busy=true;
+        int approved=links(wnd,L"PackOut - PackIn",L"执行撤销",L"",{L"CHECK"});
+        if(approved!=0){busy=false;return;}
+        ShowWindow(wnd,SW_HIDE);
+        try{store.acquire();executePackIn(store,copy);store.release();reload();}
+        catch(...){
+            store.release();
+            centeredMessageBox(wnd,L"历史日志或恢复操作失败。未确认的文件不会自动再次移动，请检查文件和日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);
+            DestroyWindow(wnd);return;
+        }
         busy=false;sync();centerPopup(wnd,MonitorFromWindow(wnd,MONITOR_DEFAULTTONEAREST));ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);
     }
     LRESULT draw(NMTVCUSTOMDRAW* n){
@@ -454,6 +531,7 @@ struct PackInWindow {
             d->execute=control(w,L"BUTTON",L"执行撤销",WS_TABSTOP|BS_DEFPUSHBUTTON,600,380,100,28,303);
             if(!d->tree)return -1;explorerTreeTheme(d->tree);if(!d->makeStates())return -1;d->reload();return 0;
         }
+        if(m==WM_ACTIVATEAPP&&wp&&!d->busy&&d->idleReady)d->refreshIdle();
         if(m==WM_NOTIFY&&reinterpret_cast<NMHDR*>(lp)->hwndFrom==d->tree){
             auto code=reinterpret_cast<NMHDR*>(lp)->code;
             if(code==NM_CUSTOMDRAW)return d->draw(reinterpret_cast<NMTVCUSTOMDRAW*>(lp));
@@ -467,7 +545,7 @@ struct PackInWindow {
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.PackIn";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
         RECT r{0,0,uiScale(714),uiScale(420)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
         wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn",WS_CAPTION|WS_SYSMENU,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
-        if(!wnd)return 1;centerPopup(wnd);ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);SetFocus(tree);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;
+        if(!wnd)return 1;store.release();idleReady=true;centerPopup(wnd);ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);SetFocus(tree);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;
     }
 };
 static int packInWindow(){

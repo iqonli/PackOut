@@ -36,6 +36,7 @@ public static class GUI {
     [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
     public static bool MouseClick(int x,int y){if(!SetCursorPos(x,y))return false;mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);return true;}
     [StructLayout(LayoutKind.Sequential)] public struct RECT {public int Left,Top,Right,Bottom;}
+    public static int[] Bounds(IntPtr w){RECT r;if(!GetWindowRect(w,out r))throw new InvalidOperationException("GetWindowRect failed");return new int[]{r.Left,r.Top,r.Right,r.Bottom};}
     public static string Class(IntPtr w){var b=new StringBuilder(256);GetClassName(w,b,b.Capacity);return b.ToString();}
     public static string Title(IntPtr w){var b=new StringBuilder(4096);GetWindowText(w,b,b.Capacity);return b.ToString();}
     public static string Text(IntPtr w){var b=new StringBuilder(32768);IntPtr r;TextMsg(w,0xD,(IntPtr)b.Capacity,b,2,1500,out r);return b.ToString();}
@@ -212,6 +213,13 @@ function EndProcess([Diagnostics.Process]$p,[int]$code=0){
 }
 function Capture([string]$name,[IntPtr]$h=[IntPtr]::Zero){
     if($h -ne [IntPtr]::Zero){[GUI]::SetForegroundWindow($h)|Out-Null;Start-Sleep -Milliseconds 300}
+    if($h -ne [IntPtr]::Zero){
+        $r=[GUI]::Bounds($h);$screen=[Windows.Forms.Screen]::FromHandle($h).Bounds
+        $dx=([double]$r[0]+$r[2]-2*$screen.Left-$screen.Width)/2
+        $dy=([double]$r[1]+$r[3]-2*$screen.Top-$screen.Height)/2
+        Log "CENTER: $name dx=$dx dy=$dy"
+        Check ([Math]::Abs($dx) -le 10 -and [Math]::Abs($dy) -le 10) "centered within 10 px: $name"
+    }
     $bounds=[Windows.Forms.SystemInformation]::VirtualScreen
     if($bounds.Width -lt 100 -or $bounds.Height -lt 100){throw "No usable virtual screen: $bounds"}
     $bmp=[Drawing.Bitmap]::new($bounds.Width,$bounds.Height)

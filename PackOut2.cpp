@@ -83,6 +83,45 @@ static fs::path normalize(const std::wstring& raw) {
     return p;
 }
 
+// Center on the physical screen containing the owner; ownerless windows
+// use the screen containing the cursor at the time of creation.
+static HMONITOR popupMonitor(HWND owner=nullptr){
+    if(owner&&IsWindow(owner))return MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST);
+    POINT p{};if(GetCursorPos(&p))return MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST);
+    return MonitorFromPoint(p,MONITOR_DEFAULTTOPRIMARY);
+}
+static void centerPopup(HWND w,HMONITOR monitor=nullptr){
+    RECT r{};MONITORINFO mi{};mi.cbSize=sizeof(mi);
+    if(!monitor)monitor=popupMonitor(GetWindow(w,GW_OWNER));
+    if(!GetWindowRect(w,&r)||!GetMonitorInfoW(monitor,&mi))return;
+    int width=r.right-r.left,height=r.bottom-r.top;
+    auto& b=mi.rcMonitor;
+    SetWindowPos(w,nullptr,b.left+(b.right-b.left-width)/2,b.top+(b.bottom-b.top-height)/2,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+}
+static HRESULT CALLBACK centerTaskDialog(HWND w,UINT notification,WPARAM,LPARAM,LONG_PTR data){
+    if(notification==TDN_CREATED)centerPopup(w,reinterpret_cast<HMONITOR>(data));
+    return S_OK;
+}
+struct PopupMessageHook{
+    HHOOK hook=nullptr;HMONITOR monitor=nullptr;PopupMessageHook* previous=nullptr;bool centered=false;
+    static PopupMessageHook*& current(){static thread_local PopupMessageHook* p=nullptr;return p;}
+    static LRESULT CALLBACK callback(int code,WPARAM wp,LPARAM lp){
+        auto* self=current();
+        if(self&&code==HCBT_ACTIVATE&&!self->centered){
+            HWND w=reinterpret_cast<HWND>(wp);wchar_t cls[32]{};
+            if(GetClassNameW(w,cls,32)&&wcscmp(cls,L"#32770")==0){self->centered=true;centerPopup(w,self->monitor);}
+        }
+        return CallNextHookEx(self?self->hook:nullptr,code,wp,lp);
+    }
+    explicit PopupMessageHook(HWND owner):monitor(popupMonitor(owner)){
+        previous=current();current()=this;hook=SetWindowsHookExW(WH_CBT,callback,nullptr,GetCurrentThreadId());
+    }
+    ~PopupMessageHook(){if(hook)UnhookWindowsHookEx(hook);current()=previous;}
+};
+static int centeredMessageBox(HWND owner,LPCWSTR text,LPCWSTR title,UINT flags){
+    PopupMessageHook h(owner);return MessageBoxW(owner,text,title,flags);
+}
+
 static int dialog(const std::wstring& title, const std::wstring& message,
                   const TASKDIALOG_BUTTON* buttons, UINT count, int selected,
                   TASKDIALOG_COMMON_BUTTON_FLAGS common = static_cast<TASKDIALOG_COMMON_BUTTON_FLAGS>(0)) {
@@ -97,6 +136,8 @@ static int dialog(const std::wstring& title, const std::wstring& message,
     cfg.pButtons = buttons;
     cfg.cButtons = count;
     cfg.nDefaultButton = selected;
+    cfg.pfCallback=centerTaskDialog;
+    cfg.lpCallbackData=reinterpret_cast<LONG_PTR>(popupMonitor());
     int choice = IDCANCEL;
     // Resolve the v6-only entry point at runtime. An absent activation context
     // or older Common Controls must never prevent the EXE from starting.
@@ -121,10 +162,10 @@ static int dialog(const std::wstring& title, const std::wstring& message,
     // Preserve the only custom choice (open the folder) even without v6.
     if (buttons && count == 2 && buttons[0].nButtonID == 101 && buttons[1].nButtonID == 102) {
         std::wstring fallback = message + L"\n\n是否打开文件夹？";
-        return MessageBoxW(nullptr, fallback.c_str(), title.c_str(),
+        return centeredMessageBox(nullptr, fallback.c_str(), title.c_str(),
                            MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES ? 101 : 102;
     }
-    MessageBoxW(nullptr, message.c_str(), title.c_str(), MB_ICONWARNING | MB_OK);
+    centeredMessageBox(nullptr, message.c_str(), title.c_str(), MB_ICONWARNING | MB_OK);
     return IDCANCEL;
 }
 static void showError(const std::wstring& title, const std::wstring& message) {
@@ -427,7 +468,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
             else if(c==L"--undo"||c==L"--packin")code=packInWindow();
             else if(c==L"--install"||c==L"--uninstall"){
                 bool install=c==L"--install";DWORD e=requestMenuChange(install);
-                if(e)MessageBoxW(nullptr,((install?std::wstring(L"无法安装右键菜单"):std::wstring(L"无法卸载右键菜单"))+L"\r\n\r\n错误 "+std::to_wstring(e)+L"\r\n"+errorText(e)).c_str(),L"PackOut",MB_OK|MB_ICONERROR);
+                if(e)centeredMessageBox(nullptr,((install?std::wstring(L"无法安装右键菜单"):std::wstring(L"无法卸载右键菜单"))+L"\r\n\r\n错误 "+std::to_wstring(e)+L"\r\n"+errorText(e)).c_str(),L"PackOut",MB_OK|MB_ICONERROR);
                 code=e?1:0;
             }else if(c==L"--install-elevated"||c==L"--uninstall-elevated")code=static_cast<int>(isElevated()?updateMachineMenu(c==L"--install-elevated"):ERROR_ELEVATION_REQUIRED);
             else code=cli(argc,argv);

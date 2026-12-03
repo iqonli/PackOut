@@ -77,6 +77,7 @@ static int links(HWND parent,const wchar_t* title,const std::wstring& main,const
     TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=parent;c.pszWindowTitle=title;c.pszMainInstruction=main.c_str();
     c.pszContent=detail.empty()?nullptr:detail.c_str();c.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION|TDF_POSITION_RELATIVE_TO_WINDOW;
     if(check){c.pszVerificationText=check;if(checked&&*checked)c.dwFlags|=TDF_VERIFICATION_FLAG_CHECKED;}
+    c.pfCallback=centerTaskDialog;c.lpCallbackData=reinterpret_cast<LONG_PTR>(popupMonitor(parent));
     c.pButtons=b.data();c.cButtons=static_cast<UINT>(b.size());c.nDefaultButton=100+defaultChoice;
     // cxWidth is expressed in dialog units, not pixels.
     c.cxWidth=choices.size()==2&&!check?175:detail.empty()?215:245;
@@ -85,7 +86,7 @@ static int links(HWND parent,const wchar_t* title,const std::wstring& main,const
     if(!f&&mod){using V=HRESULT(CALLBACK*)(DLLVERSIONINFO*);auto v=reinterpret_cast<V>(GetProcAddress(mod,"DllGetVersion"));DLLVERSIONINFO i{};i.cbSize=sizeof(i);if(v&&SUCCEEDED(v(&i))&&(i.dwMajorVersion>6||(i.dwMajorVersion==6&&i.dwMinorVersion>=10)))f=reinterpret_cast<Fn>(GetProcAddress(mod,MAKEINTRESOURCEA(345)));}
     int result=IDCANCEL;BOOL v=FALSE;
     if(!f||FAILED(f(&c,&result,nullptr,&v))) {
-        MessageBoxW(parent,L"无法打开操作选项。",L"PackOut",MB_OK|MB_ICONERROR);return -1;
+        centeredMessageBox(parent,L"无法打开操作选项。",L"PackOut",MB_OK|MB_ICONERROR);return -1;
     }
     if(checked)*checked=v!=FALSE;
     return result>=100&&result<100+static_cast<int>(choices.size())?result-100:-1;
@@ -174,8 +175,8 @@ struct InputDialog {
     int run(bool p,std::wstring& v) {
         pattern=p;value=v;WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.Input";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
         RECT r{0,0,uiScale(430),uiScale(p?334:212)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
-        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,L"PackOut.Input",L"重命名",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
-        if(!wnd)return -1;SetForegroundWindow(wnd);SetFocus(edit);MSG m;
+        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,L"PackOut.Input",L"重命名",WS_CAPTION|WS_SYSMENU,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
+        if(!wnd)return -1;centerPopup(wnd);ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);SetFocus(edit);MSG m;
         while(IsWindow(wnd)&&GetMessageW(&m,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&m)){TranslateMessage(&m);DispatchMessageW(&m);}
         if(result==1)v=value;return result;
     }
@@ -326,7 +327,7 @@ struct Progress {
     }
     bool create() {
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.Progress";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
-        wnd=CreateWindowExW(0,c.lpszClassName,L"PackOut",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,uiScale(520),uiScale(230),nullptr,nullptr,c.hInstance,this);
+        wnd=CreateWindowExW(0,c.lpszClassName,L"PackOut",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,uiScale(520),uiScale(230),nullptr,nullptr,c.hInstance,this);
         if(!wnd)return false;
         modeLabel=control(wnd,L"STATIC",std::wstring(L"MODE=")+modeName(mode),0,14,12,480,22);
         current=control(wnd,L"STATIC",L"正在扫描…",SS_PATHELLIPSIS,14,39,480,22);
@@ -336,7 +337,7 @@ struct Progress {
         amount=control(wnd,L"STATIC",L"",0,14,116,474,20);
         successLabel=control(wnd,L"STATIC",L"SUCCESS=0",0,14,145,174,22);
         failureLabel=control(wnd,L"STATIC",L"FAILED=0",0,196,145,174,22);
-        SetForegroundWindow(wnd);return true;
+        centerPopup(wnd);ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);return true;
     }
     void update(const fs::path* p=nullptr,bool force=false) {
         pump();if(!wnd||cancel)return;
@@ -369,7 +370,8 @@ struct Progress {
         }
         if(!out.empty()||(!failed&&!warnings&&!skipped&&!cancel)){DestroyWindow(wnd);return cancel?2:failed?1:0;}
         for(HWND c:{current,percent,bar,amount})ShowWindow(c,SW_HIDE);
-        SetWindowPos(wnd,nullptr,0,0,uiScale(560),uiScale(465),SWP_NOMOVE|SWP_NOZORDER);
+        auto monitor=MonitorFromWindow(wnd,MONITOR_DEFAULTTONEAREST);
+        SetWindowPos(wnd,nullptr,0,0,uiScale(560),uiScale(465),SWP_NOMOVE|SWP_NOZORDER);centerPopup(wnd,monitor);
         summaryLabel=control(wnd,L"STATIC",L"TOTAL="+std::to_wstring(success+failed+duplicate+skipped),0,14,39,520,22);
         MoveWindow(successLabel,uiScale(14),uiScale(65),uiScale(158),uiScale(22),TRUE);MoveWindow(failureLabel,uiScale(180),uiScale(65),uiScale(158),uiScale(22),TRUE);
         SetWindowTextW(successLabel,(L"SUCCESS="+std::to_wstring(success)).c_str());SetWindowTextW(failureLabel,(L"FAILED="+std::to_wstring(failed)).c_str());
@@ -710,7 +712,7 @@ static int runBatch(std::vector<fs::path> raw,Mode mode,Options o={}) {
     if(roots.empty())return 2;
     if(mode==Mode::TakeOut&&!takeOptions(o,roots.size()))return 2;
     std::unique_ptr<HistoryStore> history;
-    if(mode==Mode::AutoDel){try{history=std::make_unique<HistoryStore>();}catch(...){MessageBoxW(nullptr,L"无法打开历史日志，AutoDel 未执行。",L"PackOut",MB_OK|MB_ICONERROR);return 1;}}
+    if(mode==Mode::AutoDel){try{history=std::make_unique<HistoryStore>();}catch(...){centeredMessageBox(nullptr,L"无法打开历史日志，AutoDel 未执行。",L"PackOut",MB_OK|MB_ICONERROR);return 1;}}
     Progress g(mode);if(!g.create())return 1;std::vector<Node> nodes;
     if(history){g.history=history.get();g.histOp=&history->begin(roots);}
     for(auto& p:roots){

@@ -70,6 +70,14 @@ static int executePackIn(HistoryStore& store,const PackInSelection& selected){
     store.compact();
     return g.finish({});
 }
+// Use the system Explorer TreeView theme for native disclosure arrows.
+static void explorerTreeTheme(HWND tree){
+    static HMODULE module=LoadLibraryW(L"uxtheme.dll");
+    using Fn=HRESULT(WINAPI*)(HWND,LPCWSTR,LPCWSTR);
+    auto set=module?reinterpret_cast<Fn>(GetProcAddress(module,"SetWindowTheme")):nullptr;
+    if(tree&&set)set(tree,L"Explorer",nullptr);
+}
+
 struct PackInDetail {
     struct Entry {
         HTREEITEM item=nullptr; std::wstring label,prefix,suffix; wchar_t status=0;
@@ -177,14 +185,14 @@ struct PackInDetail {
             control(w,L"STATIC",d->counts,0,14,36,732,22);
             control(w,L"STATIC",L"原目录结构",0,14,65,360,22);
             control(w,L"STATIC",L"RESULT目录结构",0,386,65,360,22);
-            DWORD flags=TVS_HASBUTTONS|TVS_HASLINES|TVS_LINESATROOT|TVS_SHOWSELALWAYS|WS_TABSTOP;
+            DWORD flags=TVS_HASBUTTONS|TVS_LINESATROOT|TVS_SHOWSELALWAYS|WS_TABSTOP;
             d->left=control(w,WC_TREEVIEWW,L"",flags,14,88,360,226,104,WS_EX_CLIENTEDGE);
             d->right=control(w,WC_TREEVIEWW,L"",flags,386,88,360,226,105,WS_EX_CLIENTEDGE);
             control(w,L"STATIC",L"Log",0,14,325,732,22);
             d->edit=control(w,L"EDIT",L"",ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|ES_AUTOHSCROLL|WS_VSCROLL|WS_HSCROLL|WS_TABSTOP,14,348,732,122,101,WS_EX_CLIENTEDGE);
             SendMessageW(d->edit,EM_SETLIMITTEXT,0x7ffffffe,0);SetWindowTextW(d->edit,d->content.c_str());
             control(w,L"BUTTON",L"复制记录",WS_TABSTOP,648,482,98,28,102);
-            if(!d->left||!d->right||!d->edit)return -1;d->fill();return 0;
+            if(!d->left||!d->right||!d->edit)return -1;explorerTreeTheme(d->left);explorerTreeTheme(d->right);d->fill();return 0;
         }
         if(m==WM_NOTIFY){
             auto* n=reinterpret_cast<NMHDR*>(lp);if(n->hwndFrom==d->left||n->hwndFrom==d->right){
@@ -198,8 +206,8 @@ struct PackInDetail {
     void run(HWND owner){
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.PackIn.Detail";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
         RECT rect{0,0,uiScale(760),uiScale(524)};AdjustWindowRectEx(&rect,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
-        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn 详细信息",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,owner,nullptr,c.hInstance,this);
-        if(!wnd)return;EnableWindow(owner,FALSE);SetForegroundWindow(wnd);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}EnableWindow(owner,TRUE);SetForegroundWindow(owner);
+        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn 详细信息",WS_CAPTION|WS_SYSMENU,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,owner,nullptr,c.hInstance,this);
+        if(!wnd)return;centerPopup(wnd,popupMonitor(owner));EnableWindow(owner,FALSE);ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}EnableWindow(owner,TRUE);SetForegroundWindow(owner);
     }
 };
 struct PackInWindow {
@@ -294,8 +302,8 @@ struct PackInWindow {
         if(links(wnd,L"PackOut - PackIn",L"执行撤销",L"",{L"CHECK"})!=0)return;
         busy=true;ShowWindow(wnd,SW_HIDE);
         try{executePackIn(store,copy);reload();}
-        catch(...){MessageBoxW(wnd,L"历史日志或恢复操作失败。未确认的文件不会自动再次移动，请检查文件和日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);DestroyWindow(wnd);return;}
-        busy=false;sync();ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);
+        catch(...){centeredMessageBox(wnd,L"历史日志或恢复操作失败。未确认的文件不会自动再次移动，请检查文件和日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);DestroyWindow(wnd);return;}
+        busy=false;sync();centerPopup(wnd,MonitorFromWindow(wnd,MONITOR_DEFAULTTONEAREST));ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);
     }
     LRESULT draw(NMTVCUSTOMDRAW* n){
         switch(n->nmcd.dwDrawStage){
@@ -318,11 +326,11 @@ struct PackInWindow {
             control(w,L"STATIC",L"历史记录",0,14,12,684,22);
             control(w,L"STATIC",L"操作时间 原目录",0,20,39,414,22);
             for(int i=0;i<3;i++)control(w,L"STATIC",i==0?L"SUCCESS":i==1?L"FAILED":L"WARNING",SS_CENTER,446+i*84,39,84,22);
-            d->tree=control(w,WC_TREEVIEWW,L"",TVS_HASBUTTONS|TVS_HASLINES|TVS_LINESATROOT|TVS_SHOWSELALWAYS|TVS_NOHSCROLL|WS_TABSTOP,14,62,686,276,301,WS_EX_CLIENTEDGE);
+            d->tree=control(w,WC_TREEVIEWW,L"",TVS_HASBUTTONS|TVS_LINESATROOT|TVS_SHOWSELALWAYS|TVS_NOHSCROLL|WS_TABSTOP,14,62,686,276,301,WS_EX_CLIENTEDGE);
             d->summary=control(w,L"STATIC",L"",0,14,349,686,22);
             d->details=control(w,L"BUTTON",L"查看详情",WS_TABSTOP,490,380,98,28,302);
             d->execute=control(w,L"BUTTON",L"执行撤销",WS_TABSTOP|BS_DEFPUSHBUTTON,600,380,100,28,303);
-            if(!d->tree||!d->makeStates())return -1;d->reload();return 0;
+            if(!d->tree)return -1;explorerTreeTheme(d->tree);if(!d->makeStates())return -1;d->reload();return 0;
         }
         if(m==WM_NOTIFY&&reinterpret_cast<NMHDR*>(lp)->hwndFrom==d->tree){
             auto code=reinterpret_cast<NMHDR*>(lp)->code;
@@ -336,11 +344,11 @@ struct PackInWindow {
     int run(){
         WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"PackOut.PackIn";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=GetSysColorBrush(COLOR_BTNFACE);RegisterClassW(&c);
         RECT r{0,0,uiScale(714),uiScale(420)};AdjustWindowRectEx(&r,WS_CAPTION|WS_SYSMENU,FALSE,WS_EX_DLGMODALFRAME);
-        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn",WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
-        if(!wnd)return 1;SetForegroundWindow(wnd);SetFocus(tree);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;
+        wnd=CreateWindowExW(WS_EX_DLGMODALFRAME,c.lpszClassName,L"PackOut - PackIn",WS_CAPTION|WS_SYSMENU,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,this);
+        if(!wnd)return 1;centerPopup(wnd);ShowWindow(wnd,SW_SHOW);SetForegroundWindow(wnd);SetFocus(tree);MSG msg;while(IsWindow(wnd)&&GetMessageW(&msg,nullptr,0,0)>0)if(!IsDialogMessageW(wnd,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;
     }
 };
 static int packInWindow(){
     try{HistoryStore history;PackInWindow ui(history);return ui.run();}
-    catch(...){MessageBoxW(nullptr,L"无法读取历史日志，或另一个 PackOut 正在使用日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);return 1;}
+    catch(...){centeredMessageBox(nullptr,L"无法读取历史日志，或另一个 PackOut 正在使用日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);return 1;}
 }

@@ -472,6 +472,9 @@ struct PackInWindow {
                 caretOp=row.op->id;caretRoot=row.root?normalizedKey(row.root->source):L"";
             }
         }
+        // Unbind TreeView row pointers before the history map is replaced.
+        SendMessageW(tree,TVM_DELETEITEM,0,reinterpret_cast<LPARAM>(TVI_ROOT));
+        rows.clear();selected.clear();
         try{
             store.acquire(); // A separate AutoDel has finished or made a new durable event.
             reload();
@@ -488,6 +491,7 @@ struct PackInWindow {
             sync();store.release();recordHistoryStamp();
         }catch(...){
             store.release(); // A failed load retains the prior in-memory history.
+            reload();
         }
     }
     void showDetails(){
@@ -507,6 +511,8 @@ struct PackInWindow {
         auto checked=selected;busy=true;
         int approved=links(wnd,L"PackOut - PackIn",L"清除历史",L"",{L"CHECK"});
         if(approved!=0){busy=false;return;}
+        SendMessageW(tree,TVM_DELETEITEM,0,reinterpret_cast<LPARAM>(TVI_ROOT));
+        rows.clear();selected.clear();
         try{
             store.acquire();
             for(const auto& k:checked){
@@ -518,6 +524,7 @@ struct PackInWindow {
         }catch(...){
             store.release();
             centeredMessageBox(wnd,L"无法清除历史日志。",L"PackOut - PackIn",MB_OK|MB_ICONERROR);
+            reload();
         }
         busy=false;sync();
     }
@@ -527,6 +534,8 @@ struct PackInWindow {
         int approved=links(wnd,L"PackOut - PackIn",L"执行撤销",L"",{L"CHECK"});
         if(approved!=0){busy=false;return;}
         ShowWindow(wnd,SW_HIDE);
+        SendMessageW(tree,TVM_DELETEITEM,0,reinterpret_cast<LPARAM>(TVI_ROOT));
+        rows.clear();selected.clear();
         try{store.acquire();executePackIn(store,copy);store.release();reload();recordHistoryStamp();}
         catch(...){
             store.release();

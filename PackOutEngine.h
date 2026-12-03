@@ -141,6 +141,14 @@ struct InputDialog {
             if(d->pattern){
                 // A read-only multiline edit expands real tabs using one common tab stop.
                 HWND help=control(w,L"EDIT",L"",ES_MULTILINE|ES_READONLY|ES_LEFT,14,y,402,82);
+                static HFONT helpFont=[](){
+                    LOGFONTW lf{};
+                    if(!GetObjectW(uiFont(),sizeof(lf),&lf))return uiFont();
+                    wcscpy_s(lf.lfFaceName,LF_FACESIZE,L"Consolas");
+                    lf.lfCharSet=DEFAULT_CHARSET;
+                    HFONT f=CreateFontIndirectW(&lf);return f?f:uiFont();
+                }();
+                SendMessageW(help,WM_SETFONT,reinterpret_cast<WPARAM>(helpFont),FALSE);
                 int tab=76;SendMessageW(help,EM_SETTABSTOPS,1,reinterpret_cast<LPARAM>(&tab));
                 SetWindowTextW(help,L"%filename%\t文件名（不含扩展名）\r\n%index%\t1 2 34 567\r\n%index00%\t01 02 34 567\r\n%index000%\t001 002 034 567");
                 y+=88;

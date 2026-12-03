@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 $Exe=(Resolve-Path $Exe).Path
 New-Item -ItemType Directory -Path $Output -Force|Out-Null
 $Output=(Resolve-Path $Output).Path
-$root=Join-Path $env:RUNNER_TEMP ('packout-gui-'+[guid]::NewGuid().ToString('N'))
+$root=Join-Path $env:RUNNER_TEMP ('po-'+[guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Path $root|Out-Null
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -43,6 +43,45 @@ public static class GUI {
     public static IntPtr[] Windows(int pid){var a=new List<IntPtr>();EnumWindows((w,p)=>{uint id;GetWindowThreadProcessId(w,out id);if(id==pid&&IsWindowVisible(w))a.Add(w);return true;},IntPtr.Zero);return a.ToArray();}
     public static IntPtr[] Children(IntPtr w){var a=new List<IntPtr>();EnumChildWindows(w,(h,p)=>{if(IsWindowVisible(h))a.Add(h);return true;},IntPtr.Zero);return a.ToArray();}
     public static bool Click(IntPtr w){if(!IsWindow(w)||!IsWindowEnabled(w))return false;return PostMessage(w,0xF5,IntPtr.Zero,IntPtr.Zero);}
+    // TreeView messages with pointer parameters are not marshalled across
+    // processes. Read its actual Unicode labels using memory in the target.
+    [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr VirtualAllocEx(IntPtr p,IntPtr address,UIntPtr size,uint type,uint protect);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool VirtualFreeEx(IntPtr p,IntPtr address,UIntPtr size,uint type);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool WriteProcessMemory(IntPtr p,IntPtr address,byte[] data,UIntPtr size,out UIntPtr written);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool ReadProcessMemory(IntPtr p,IntPtr address,byte[] data,UIntPtr size,out UIntPtr read);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("user32.dll",EntryPoint="SendMessageW")] static extern IntPtr Send(IntPtr h,uint m,IntPtr wp,IntPtr lp);
+    [StructLayout(LayoutKind.Sequential)]
+    struct TVITEM {public uint mask;public IntPtr item;public uint state,stateMask;public IntPtr text;public int textMax,image,selectedImage,children;public IntPtr param;}
+    public static string[] TreeNames(IntPtr tree){
+        uint pid;GetWindowThreadProcessId(tree,out pid);
+        IntPtr process=OpenProcess(0x0038,false,pid);
+        if(process==IntPtr.Zero)throw new InvalidOperationException("OpenProcess for TreeView failed");
+        IntPtr remote=IntPtr.Zero,local=IntPtr.Zero;
+        try {
+            int sz=Marshal.SizeOf(typeof(TVITEM));int capacity=32768;
+            remote=VirtualAllocEx(process,IntPtr.Zero,(UIntPtr)(sz+capacity*2),0x3000,4);
+            if(remote==IntPtr.Zero)throw new InvalidOperationException("VirtualAllocEx for TreeView failed");
+            local=Marshal.AllocHGlobal(sz);var names=new List<string>();
+            var queue=new Queue<IntPtr>();IntPtr first=Send(tree,0x110A,IntPtr.Zero,IntPtr.Zero);
+            if(first!=IntPtr.Zero)queue.Enqueue(first);
+            while(queue.Count>0){
+                IntPtr item=queue.Dequeue();
+                var next=Send(tree,0x110A,(IntPtr)1,item);if(next!=IntPtr.Zero)queue.Enqueue(next);
+                var child=Send(tree,0x110A,(IntPtr)4,item);if(child!=IntPtr.Zero)queue.Enqueue(child);
+                var tv=new TVITEM{mask=1,item=item,text=IntPtr.Add(remote,sz),textMax=capacity};
+                Marshal.StructureToPtr(tv,local,false);var b=new byte[sz];Marshal.Copy(local,b,0,sz);UIntPtr n;
+                if(!WriteProcessMemory(process,remote,b,(UIntPtr)sz,out n)||n.ToUInt64()!=(ulong)sz)throw new InvalidOperationException("write TVITEM failed");
+                if(Send(tree,0x113E,IntPtr.Zero,remote)==IntPtr.Zero)throw new InvalidOperationException("TVM_GETITEMW failed");
+                byte[] txt=new byte[capacity*2];
+                if(!ReadProcessMemory(process,IntPtr.Add(remote,sz),txt,(UIntPtr)txt.Length,out n))throw new InvalidOperationException("read TreeView text failed");
+                string name=Encoding.Unicode.GetString(txt);int zero=name.IndexOf('\0');names.Add(zero<0?name:name.Substring(0,zero));
+                if(names.Count>100000)throw new InvalidOperationException("unexpected TreeView size");
+            }
+            return names.ToArray();
+        }finally{if(local!=IntPtr.Zero)Marshal.FreeHGlobal(local);if(remote!=IntPtr.Zero)VirtualFreeEx(process,remote,UIntPtr.Zero,0x8000);CloseHandle(process);}
+    }
     public static bool Close(IntPtr w){return PostMessage(w,0x10,IntPtr.Zero,IntPtr.Zero);}
 }
 '@
@@ -358,11 +397,13 @@ try{
             [void](FindChild $detail 'Log')
             Check ([GUI]::Class((Id $detail 104)) -eq 'SysTreeView32') 'original directory tree'
             Check ([GUI]::Class((Id $detail 105)) -eq 'SysTreeView32') 'RESULT directory tree'
-            $leftNames=@(UiElements (Id $detail 104) | ForEach-Object {$_.Current.Name})
-            $rightNames=@(UiElements (Id $detail 105) | ForEach-Object {$_.Current.Name})
+            Capture '16-packin-detail' $detail
+            $leftNames=@([GUI]::TreeNames((Id $detail 104)))
+            $rightNames=@([GUI]::TreeNames((Id $detail 105)))
+            Log ('ORIGINAL TREE: '+($leftNames -join ' | '))
+            Log ('RESULT TREE: '+($rightNames -join ' | '))
             Check ($leftNames -contains '01.flac' -and $leftNames -contains '02.flac') 'original file names in source tree'
             Check ($rightNames -contains '01 (1).flac' -and $rightNames -contains '02.flac') 'actual renamed destination in RESULT tree'
-            Capture '16-packin-detail' $detail
             Check ([GUI]::Close($detail)) 'close details'
             $h=Window $p 'PackOut - PackIn' '历史记录'
             Click $h (Id $h 303)

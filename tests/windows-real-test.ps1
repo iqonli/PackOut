@@ -202,6 +202,26 @@ try {
         if ($p) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     }
 
+    Log 'PROBE: Locked file during AutoDel (native Shell conflict dialog)'
+    $lockedRoot = Join-Path $Sandbox 'locked-case'
+    $lockedSource = Join-Path $lockedRoot 'LockedSource'
+    $lockedPath = Join-Path $lockedSource 'video.mp4'
+    Put $lockedPath ('video file placeholder' * 100)
+    $lockedHandle = [IO.File]::Open($lockedPath,[IO.FileMode]::Open,
+                                    [IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    $p = $null
+    try {
+        $p = StartProbe @('--autodel',$lockedSource)
+        Start-Sleep -Milliseconds 1900
+        Capture 'locked-file-dialog'
+        Log "PROBE: locked source still exists=$(Test-Path -LiteralPath $lockedPath)"
+    } finally {
+        if ($p -and -not $p.HasExited) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        }
+        $lockedHandle.Dispose()
+    }
+
     Log 'PROBE: Windows Shell file operation progress'
     $root = Join-Path $Sandbox 'progress-case'
     $src = Join-Path $root 'LargeFolder'
@@ -209,15 +229,15 @@ try {
     $large = Join-Path $src 'large-1536mb.bin'
     $stream = [IO.File]::Open($large,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
     try { $stream.SetLength(1536MB) } finally { $stream.Dispose() }
-    for ($i = 0; $i -lt 64; $i++) { Put (Join-Path $src ("tiny-{0:D3}.txt" -f $i)) ('x' * 512) }
+    for ($i = 0; $i -lt 10000; $i++) { Put (Join-Path $src ("tiny-{0:D5}.txt" -f $i)) ('x' * 512) }
 
     $p = $null
     try {
         $p = StartProbe @('--remain',$src)
-        for ($i = 0; $i -lt 24; $i++) {
+        for ($i = 0; $i -lt 80; $i++) {
             Start-Sleep -Milliseconds 150
             if ($p.HasExited) { break }
-            if ($i -eq 1 -or $i -eq 5 -or $i -eq 10) {
+            if ($i -in @(1,5,10,20,40,70)) {
                 Capture ("native-progress-" + $i)
             }
         }

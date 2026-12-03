@@ -1,0 +1,22 @@
+name: Publish PackOut 2.0.2
+on:
+  push:
+    paths:
+      - '.github/workflows/publish-202.yml'
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish verified build archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/iqonli/PackOut/actions/artifacts/15709352914/zip > PackOut2-x64.zip
+          gh api repos/iqonli/PackOut/actions/artifacts/15710110019/zip > PackOut2-x86.zip
+          echo '0c1bfc28f6ba29e4206f41aedf868ed1976bf7dab22304a93f23e53141a41859  PackOut2-x64.zip' | sha256sum -c
+          echo 'd920ea229d391d43a97f6769d8c34bf303063a0b9a5abacadac643447146f4e6  PackOut2-x86.zip' | sha256sum -c
+          gh run watch 47086993199 --repo iqonli/PackOut --exit-status --interval 5
+          gh release create v2.0.2 PackOut2-x64.zip PackOut2-x86.zip --repo iqonli/PackOut --target 6b165a62050a16a6302877ad93d9b0f946abeca8 --title 'PackOut 2.0.2' --notes '全用户右键菜单，必要时 UAC 提权；AutoDel 和 Copy 直接显示于一级菜单；原 Remain 改名 Copy。x86/x64 编译和 Windows 回归测试通过。' --latest

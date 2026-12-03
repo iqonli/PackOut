@@ -1,0 +1,36 @@
+name: PackOut Windows GUI Tests
+
+on:
+  push:
+    paths:
+      - 'tests/windows-gui-test.ps1'
+      - '.github/workflows/windows-gui-test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gui:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Compile PackOut
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /utf-8 /O2 /MT PackOut2.cpp /Fe:PackOut2-gui.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
+      - name: Run interactive GUI assertions and capture full virtual desktop
+        shell: pwsh
+        timeout-minutes: 14
+        run: ./tests/windows-gui-test.ps1 -Exe ./PackOut2-gui.exe -Output ./gui-output
+      - name: Upload unmodified full-desktop PNGs and GUI report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PackOut2-GUI-full-desktop
+          path: gui-output/
+          if-no-files-found: warn
+          retention-days: 7

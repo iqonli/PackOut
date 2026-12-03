@@ -1,0 +1,256 @@
+param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Output)
+$ErrorActionPreference='Stop'
+$Exe=(Resolve-Path $Exe).Path
+New-Item -ItemType Directory -Path $Output -Force|Out-Null
+$Output=(Resolve-Path $Output).Path
+$root=Join-Path $env:RUNNER_TEMP ('packout-gui-'+[guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $root|Out-Null
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class GUI {
+    public delegate bool EnumProc(IntPtr h, IntPtr p);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f,IntPtr p);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr w,EnumProc f,IntPtr p);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w,out uint p);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr w);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr w);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr w);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr w,int id);
+    [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr w);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr w,StringBuilder b,int n);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr w,StringBuilder b,int n);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")] static extern IntPtr TextMsg(IntPtr w,uint m,IntPtr a,StringBuilder b,uint f,uint ms,out IntPtr r);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")] static extern IntPtr SetMsg(IntPtr w,uint m,IntPtr a,string b,uint f,uint ms,out IntPtr r);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr w,uint m,IntPtr a,IntPtr b);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w,int n);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr w,out RECT r);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT {public int Left,Top,Right,Bottom;}
+    public static string Class(IntPtr w){var b=new StringBuilder(256);GetClassName(w,b,b.Capacity);return b.ToString();}
+    public static string Title(IntPtr w){var b=new StringBuilder(4096);GetWindowText(w,b,b.Capacity);return b.ToString();}
+    public static string Text(IntPtr w){var b=new StringBuilder(32768);IntPtr r;TextMsg(w,0xD,(IntPtr)b.Capacity,b,2,1500,out r);return b.ToString();}
+    public static bool SetText(IntPtr w,string value){IntPtr r;return SetMsg(w,0xC,IntPtr.Zero,value,2,3000,out r)!=IntPtr.Zero&&r!=IntPtr.Zero;}
+    public static IntPtr[] Windows(int pid){var a=new List<IntPtr>();EnumWindows((w,p)=>{uint id;GetWindowThreadProcessId(w,out id);if(id==pid&&IsWindowVisible(w))a.Add(w);return true;},IntPtr.Zero);return a.ToArray();}
+    public static IntPtr[] Children(IntPtr w){var a=new List<IntPtr>();EnumChildWindows(w,(h,p)=>{if(IsWindowVisible(h))a.Add(h);return true;},IntPtr.Zero);return a.ToArray();}
+    public static bool Click(IntPtr w){if(!IsWindow(w)||!IsWindowEnabled(w))return false;return PostMessage(w,0xF5,IntPtr.Zero,IntPtr.Zero);}
+    public static bool Close(IntPtr w){return PostMessage(w,0x10,IntPtr.Zero,IntPtr.Zero);}
+}
+'@
+$shots=[Collections.Generic.List[object]]::new()
+$results=[Collections.Generic.List[object]]::new()
+$processes=[Collections.Generic.List[Diagnostics.Process]]::new()
+function Log([string]$s){$line="[$(Get-Date -Format HH:mm:ss.fff)] $s";Write-Host $line;Add-Content -LiteralPath "$Output\gui.log" -Value $line -Encoding utf8}
+function Check([bool]$v,[string]$what){if(!$v){throw "ASSERTION FAILED: $what"};Log "PASS: $what"}
+function Put($p,$s){[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($p))|Out-Null;[IO.File]::WriteAllText($p,$s)}
+function Launch([string[]]$argsList){
+    $q=@();foreach($arg in $argsList){$q+=('"'+$arg.Replace('"','\"')+'"')}
+    $p=Start-Process -FilePath $Exe -ArgumentList $q -PassThru
+    $processes.Add($p);return $p
+}
+function Window([Diagnostics.Process]$p,[string]$title,[string]$child='', [int]$timeout=15000){
+    $until=(Get-Date).AddMilliseconds($timeout)
+    do{
+        if($p.HasExited){throw "Process exited $($p.ExitCode) before window $title / $child"}
+        foreach($h in [GUI]::Windows($p.Id)){
+            if([GUI]::Title($h) -ne $title){continue}
+            if(!$child){return $h}
+            foreach($c in [GUI]::Children($h)){if([GUI]::Text($c).Contains($child)){return $h}}
+        }
+        Start-Sleep -Milliseconds 80
+    }while((Get-Date) -lt $until)
+    throw "Window not found: $title / $child"
+}
+function FindChild([IntPtr]$h,[string]$text){
+    foreach($c in [GUI]::Children($h)){if([GUI]::Text($c).Contains($text)){return $c}}
+    throw "Control not found: $text"
+}
+function Id([IntPtr]$h,[int]$id){$c=[GUI]::GetDlgItem($h,$id);if($c -eq [IntPtr]::Zero){throw "Control ID $id not found"};return $c}
+function Click([IntPtr]$h,[IntPtr]$c){
+    [GUI]::SetForegroundWindow($h)|Out-Null
+    Check ([GUI]::Click($c)) "invoke $([GUI]::GetDlgCtrlID($c))"
+    Start-Sleep -Milliseconds 180
+}
+function EndProcess([Diagnostics.Process]$p,[int]$code=0){
+    Check ($p.WaitForExit(30000)) 'process exits'
+    Check ($p.ExitCode -eq $code) "exit code $code"
+}
+function Capture([string]$name,[IntPtr]$h=[IntPtr]::Zero){
+    if($h -ne [IntPtr]::Zero){[GUI]::SetForegroundWindow($h)|Out-Null;Start-Sleep -Milliseconds 300}
+    $bounds=[Windows.Forms.SystemInformation]::VirtualScreen
+    if($bounds.Width -lt 100 -or $bounds.Height -lt 100){throw "No usable virtual screen: $bounds"}
+    $bmp=[Drawing.Bitmap]::new($bounds.Width,$bounds.Height)
+    $graphics=[Drawing.Graphics]::FromImage($bmp)
+    try{
+        $graphics.CopyFromScreen($bounds.Left,$bounds.Top,0,0,$bmp.Size,[Drawing.CopyPixelOperation]::SourceCopy)
+        $file="$Output\$name.png";$bmp.Save($file,[Drawing.Imaging.ImageFormat]::Png)
+        $colors=[Collections.Generic.HashSet[int]]::new()
+        for($y=0;$y -lt $bmp.Height;$y+=20){for($x=0;$x -lt $bmp.Width;$x+=20){[void]$colors.Add($bmp.GetPixel($x,$y).ToArgb())}}
+        $titles=@(Get-Process|Where-Object {$_.MainWindowTitle}|ForEach-Object {$_.MainWindowTitle})
+        $shots.Add([ordered]@{file="$name.png";width=$bounds.Width;height=$bounds.Height;x=$bounds.Left;y=$bounds.Top;sampleColors=$colors.Count;window=if($h -ne [IntPtr]::Zero){[GUI]::Title($h)}else{''};titles=$titles;sha256=(Get-FileHash $file -Algorithm SHA256).Hash})
+        Log "FULL DESKTOP: $name.png $($bounds.Width)x$($bounds.Height), colors=$($colors.Count)"
+        if($colors.Count -lt 3){throw 'Desktop capture is blank or uniform'}
+    }finally{$graphics.Dispose();$bmp.Dispose()}
+}
+function Case([string]$name,[scriptblock]$body){
+    Log "TEST: $name"
+    $before=$processes.Count
+    try{& $body;$results.Add([ordered]@{name=$name;status='PASS'})}
+    catch{
+        $detail=$_.Exception.Message;Log "FAIL: $name : $detail"
+        $results.Add([ordered]@{name=$name;status='FAIL';detail=$detail})
+        try{Capture ('failure-'+($results.Count.ToString('00')))}catch{Log "Failure capture: $_"}
+    }finally{
+        for($i=$before;$i -lt $processes.Count;$i++){if(!$processes[$i].HasExited){Stop-Process -Id $processes[$i].Id -Force -ErrorAction SilentlyContinue}}
+    }
+}
+try{
+    Log "Runner OS: $([Environment]::OSVersion.VersionString); interactive=$([Environment]::UserInteractive); session=$((Get-Process -Id $PID).SessionId)"
+    Case 'Full virtual desktop baseline' {Capture '00-desktop'}
+    Case 'File conflict: command links, apply all, rename' {
+        $a=Join-Path $root 'file\A'
+        Put "$a\Music.flac" 'new';Put "$root\file\Music.flac" 'old'
+        Put "$a\Track.flac" 'new2';Put "$root\file\Track.flac" 'old2'
+        $p=Launch @('--copy',$a)
+        $h=Window $p '替换或跳过文件' '保留这两个文件'
+        Capture '01-file-conflict' $h
+        Click $h (FindChild $h '对所有当前项目执行此操作')
+        Capture '02-file-conflict-apply-all' $h
+        Click $h (Id $h 101)
+        EndProcess $p
+        Check (([IO.File]::ReadAllText("$root\file\Music (1).flac")) -eq 'new') 'first conflict renamed'
+        Check (([IO.File]::ReadAllText("$root\file\Track (1).flac")) -eq 'new2') 'second conflict used apply-all'
+        Check ([IO.File]::Exists("$a\Music.flac")) 'copy retains source'
+    }
+    Case 'Folder conflict: merge and retain hierarchy' {
+        $a=Join-Path $root 'folder\A'
+        Put "$a\Music\one.txt" 'one';Put "$root\folder\Music\two.txt" 'two'
+        $p=Launch @('--autodel',$a)
+        $h=Window $p '确认文件夹替换' '合并文件夹'
+        Capture '03-folder-conflict' $h
+        Click $h (Id $h 100);EndProcess $p
+        Check ([IO.File]::Exists("$root\folder\Music\one.txt")) 'merged source file'
+        Check ([IO.File]::Exists("$root\folder\Music\two.txt")) 'existing destination kept'
+        Check (!(Test-Path -LiteralPath $a)) 'AutoDel removed empty source'
+    }
+    Case 'TakeOut merge: naming, dedup and path separator live preview' {
+        $a=Join-Path $root 'take\A';$b=Join-Path $root 'take\B'
+        Put "$a\Music\Album\01.flac" 'same';Put "$b\duplicate.flac" 'same'
+        Put "$b\Pictures\tag\01.png" 'distinct'
+        $p=Launch @('--batch-takeout',$a,$b)
+        $h=Window $p 'PackOut - TakeOut' '将所有文件夹合并Take'
+        Capture '04-takeout-multi' $h
+        Click $h (Id $h 101)
+        $h=Window $p 'PackOut - TakeOut' '若文件完全相同'
+        Capture '05-takeout-naming' $h
+        Click $h (FindChild $h '若文件完全相同')
+        Click $h (Id $h 102)
+        $h=Window $p '重命名' '设置路径分隔符'
+        Capture '06-separator-default' $h
+        Check ([GUI]::SetText((Id $h 10),'-')) 'edit separator'
+        Start-Sleep -Milliseconds 100
+        [void](FindChild $h 'Music-Album-01.flac')
+        Capture '07-separator-live-preview' $h
+        Click $h (Id $h 1);EndProcess $p
+        $out="$root\take\A and 1 folders (TakeOut)"
+        Check ([IO.File]::Exists("$out\A-Music-Album-01.flac")) 'separator applied'
+        Check (![IO.File]::Exists("$out\B-duplicate.flac")) 'checked dedup applied'
+        Check ([IO.File]::Exists("$out\B-Pictures-tag-01.png")) 'distinct file kept'
+    }
+    Case 'TakeOut rename template: back, invalid template, preview and confirmation' {
+        $a=Join-Path $root 'pattern\A'
+        Put "$a\Music.flac" 'first';Put "$a\Music\Music.flac" 'second'
+        $p=Launch @('--takeout',$a)
+        $h=Window $p 'PackOut - TakeOut' '若文件完全相同'
+        Click $h (Id $h 101)
+        $h=Window $p '重命名' '设置路径分隔符'
+        Click $h (Id $h 11)
+        $h=Window $p 'PackOut - TakeOut' '若文件完全相同'
+        Click $h (Id $h 100)
+        $h=Window $p '重命名' '设置重命名内容'
+        Capture '08-rename-default' $h
+        Check ([GUI]::SetText((Id $h 10),'%filename%')) 'invalid template entered'
+        Start-Sleep -Milliseconds 100
+        Check (![GUI]::IsWindowEnabled((Id $h 1))) 'invalid template disables OK'
+        Check ([GUI]::SetText((Id $h 10),'%filename% (%index000%)')) 'padded index template entered'
+        Start-Sleep -Milliseconds 100
+        [void](FindChild $h 'Music (034).flac')
+        Check ([GUI]::IsWindowEnabled((Id $h 1))) 'valid template enables OK'
+        Capture '09-rename-live-preview' $h
+        Click $h (Id $h 1);EndProcess $p
+        Check ([IO.File]::Exists("$root\pattern\A (TakeOut)\Music (001).flac")) 'template applied'
+    }
+    Case 'Progress: real byte copying, no cancel button, close and report' {
+        $a=Join-Path $root 'progress\A'
+        [IO.Directory]::CreateDirectory($a)|Out-Null
+        for($i=0;$i -lt 16;$i++){
+            $f=[IO.File]::Open("$a\large$i.bin",[IO.FileMode]::CreateNew)
+            try{$f.SetLength(128MB)}finally{$f.Dispose()}
+        }
+        $p=Launch @('--batch-copy',$a)
+        $h=Window $p 'PackOut' 'MODE=Copy'
+        Check (([GUI]::GetDlgItem($h,2)) -eq [IntPtr]::Zero) 'no Cancel button'
+        $until=(Get-Date).AddSeconds(8)
+        $found=$false
+        do{
+            if($p.HasExited){break}
+            foreach($c in [GUI]::Children($h)){if([GUI]::Text($c) -match '已完成 [0-9.]+%'){$found=$true;break}}
+            if(!$found){Start-Sleep -Milliseconds 20}
+        }while(!$found -and (Get-Date) -lt $until)
+        Check $found 'determinate byte progress'
+        Capture '10-byte-progress' $h
+        Check ([GUI]::Close($h)) 'close progress via titlebar'
+        $h=Window $p 'PackOut' '详细信息'
+        Capture '11-cancel-report' $h
+        Click $h (Id $h 8)
+        EndProcess $p 2
+        Check (@(Get-ChildItem -LiteralPath $a -File -Force).Count -eq 16) 'all originals retained'
+        Check (@(Get-ChildItem -LiteralPath "$root\progress" -Recurse -Force -Filter '.PackOut-*.tmp').Count -eq 0) 'no unfinished temporary files'
+    }
+    Case 'Final report: failure, warning, clipboard' {
+        $a=Join-Path $root 'report\A'
+        Put "$a\good.txt" 'good';Put "$a\locked.txt" 'locked'
+        $rel=('a'*130)+'\'+('b'*130)+'\Music.flac';Put "$a\$rel" 'long'
+        $lock=[IO.File]::Open("$a\locked.txt",[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        try{
+            $p=Launch @('--takeout','--name=path',$a)
+            $h=Window $p 'PackOut' '详细信息'
+            [void](FindChild $h 'FAILED=1');[void](FindChild $h 'WARNING=1')
+            Capture '12-final-report' $h
+            Click $h (Id $h 201)
+            $clip=Get-Clipboard -Raw
+            Check ($clip -match 'FAILED=1' -and $clip -match 'WARNING=1') 'clipboard report content'
+            Click $h (Id $h 8);EndProcess $p 1
+            Check ([IO.File]::Exists("$a\locked.txt")) 'locked source preserved'
+            Check ([IO.File]::Exists("$root\report\A (TakeOut)\good.txt")) 'unrelated file copied'
+        }finally{$lock.Dispose()}
+    }
+    Case 'Close TakeOut command-link window without Cancel button' {
+        $a=Join-Path $root 'close\A';Put "$a\one.txt" 'one'
+        $p=Launch @('--takeout',$a)
+        $h=Window $p 'PackOut - TakeOut' '重命名每个文件到'
+        Check (([GUI]::GetDlgItem($h,2)) -eq [IntPtr]::Zero) 'no Cancel button in command-link dialog'
+        Check ([GUI]::Close($h)) 'close naming via titlebar'
+        EndProcess $p 2
+        Check (!(Test-Path -LiteralPath "$root\close\A (TakeOut)")) 'no output created'
+    }
+    Case 'Error report: inaccessible source' {
+        $p=Launch @('--copy',"$root\does-not-exist")
+        $h=Window $p 'PackOut' '详细信息'
+        Capture '13-invalid-source-report' $h
+        [void](FindChild $h 'FAILED=1')
+        Click $h (Id $h 8);EndProcess $p 1
+    }
+}finally{
+    $report=[ordered]@{runner=$env:RUNNER_OS;os=[Environment]::OSVersion.VersionString;session=(Get-Process -Id $PID).SessionId;pass=@($results|Where-Object status -eq 'PASS').Count;fail=@($results|Where-Object status -eq 'FAIL').Count;tests=$results;screenshots=$shots}
+    $report|ConvertTo-Json -Depth 8|Set-Content "$Output\gui-report.json" -Encoding utf8
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    Log "SUMMARY: PASS=$($report.pass) FAILED=$($report.fail) SCREENSHOTS=$($shots.Count)"
+}
+if($report.fail){throw 'GUI tests failed; inspect gui-report.json and full-desktop PNGs'}

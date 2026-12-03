@@ -1,4 +1,4 @@
-// PackOut 2.1.0 file engine and native UI.
+// PackOut 2.2.1 file engine and native UI.
 #include <deque>
 #include <tuple>
 #include <richedit.h>
@@ -35,6 +35,7 @@ static bool safeParents(const fs::path& p) {
     }return true;
 }
 static bool missing(DWORD e) { return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND; }
+static void selectShellResults(const std::vector<fs::path>& results);
 static bool beneath(const fs::path& p,const fs::path& q) {
     auto a=normalizedKey(p),b=normalizedKey(q);
     return a==b || (!b.empty()&&a.size()>b.size()&&a.compare(0,b.size(),b)==0&&(b.back()==L'\\'||a[b.size()]==L'\\'));
@@ -345,7 +346,7 @@ struct HistoryStore {
 struct Progress {
     HWND wnd{},modeLabel{},current{},percent{},bar{},amount{},successLabel{},failureLabel{},summaryLabel{},duplicateLabel{},warningLabel{},reportBox{};
     Mode mode;U64 total=0,done=0,active=0,success=0,failed=0,duplicate=0,skipped=0,warnings=0;bool cancel=false,finished=false,scanning=true;
-    std::wstring log;std::vector<fs::path> destinations,results;int packDepth=0;ULONGLONG lastUpdate=0;
+    std::wstring log;std::vector<fs::path> destinations,results,retained;int packDepth=0;ULONGLONG lastUpdate=0;
     bool deferDirRemoval=false,cleaning=false;
     fs::path sameNameRoot; // Only set while promoting a direct same-name child in AutoDel.
     HistoryStore* history=nullptr;HistoryOperation* histOp=nullptr;HistoryRoot* histRoot=nullptr;HistoryFile* histFile=nullptr;bool undoing=false;bool forceApproved=false;U64 forceSize=0,forceLo=0,forceHi=0;
@@ -372,6 +373,7 @@ struct Progress {
         if(msg==WM_COMMAND&&d->finished){switch(LOWORD(wp)){
             case 201:d->clipboard();return 0;
             case 202:for(const auto& p:d->destinations)ShellExecuteW(w,L"open",p.c_str(),nullptr,nullptr,SW_SHOWNORMAL);return 0;
+            case 203:selectShellResults(d->retained);return 0;
             case IDCLOSE:DestroyWindow(w);return 0;
         }}return DefWindowProcW(w,msg,wp,lp);
     }
@@ -407,6 +409,7 @@ struct Progress {
     void warn(const fs::path& p,const std::wstring& s){++warnings;if(histRoot&&!undoing)++histRoot->warnings;log+=L"WARNING "+p.wstring()+L"\r\n"+s+L"\r\n\r\n";}
     void skip(const fs::path& p){++skipped;log+=L"SKIPPED "+p.wstring()+L"\r\n";}
     void finishFile(U64 n){active=0;done+=n;update(nullptr,true);}
+    void keep(const fs::path& p){if(attr(p)==INVALID_FILE_ATTRIBUTES||!safeParents(p))return;for(const auto& q:retained)if(normalizedKey(q)==normalizedKey(p))return;retained.push_back(p);}
     void addResult(const fs::path& p){for(auto& q:results)if(normalizedKey(p)==normalizedKey(q))return;results.push_back(p);}
     void addDest(const fs::path& p){for(auto& q:destinations)if(normalizedKey(p)==normalizedKey(q))return;destinations.push_back(p);}
     int finish(const fs::path& out) {
@@ -454,6 +457,7 @@ struct Progress {
             SendMessageW(reportBox,EM_SETREADONLY,TRUE,0);
             InvalidateRect(reportBox,nullptr,TRUE);
         }
+        if(!retained.empty())control(wnd,L"BUTTON",L"手动删除",WS_TABSTOP,14,377,100,28,203);
         control(wnd,L"BUTTON",L"复制报告",WS_TABSTOP,226,377,92,28,201);
         auto open=control(wnd,L"BUTTON",L"打开文件夹",WS_TABSTOP,326,377,106,28,202);EnableWindow(open,!destinations.empty());
         control(wnd,L"BUTTON",L"关闭",BS_DEFPUSHBUTTON|WS_TABSTOP,440,377,92,28,IDCLOSE);

@@ -1,4 +1,4 @@
-// PackOut 2.2.0 - native Windows file utility, C++17.
+// PackOut 2.2.1 - native Windows file utility, C++17.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define UNICODE
@@ -412,15 +412,24 @@ static std::wstring input() {
         text = text.substr(1, text.size() - 2);
     return text;
 }
+static void clearConsole(){
+    HANDLE h=GetStdHandle(STD_OUTPUT_HANDLE);CONSOLE_SCREEN_BUFFER_INFO info{};
+    if(!h||h==INVALID_HANDLE_VALUE||!GetConsoleScreenBufferInfo(h,&info))return;
+    DWORD cells=static_cast<DWORD>(info.dwSize.X)*info.dwSize.Y,filled=0;COORD top{};
+    FillConsoleOutputCharacterW(h,L' ',cells,top,&filled);
+    FillConsoleOutputAttribute(h,info.wAttributes,cells,top,&filled);
+    SetConsoleCursorPosition(h,top);
+}
 static void prompt() { output(L">", 14); }
 static void settings() {
     for (;;) {
-        output(L"PackOut v2.2.0\n\n设置\n\n", 10);
+        output(L"PackOut v2.2.1\n\n设置\n\n", 10);
         output(L"0=返回\n1=安装右键菜单（所有用户）\n2=卸载右键菜单（所有用户）\n");
         output(std::wstring(L"3=当前为")+(recursiveSetting()?L"开":L"关")+L"：设置PackOut的操作目标为递归中第一个包含多个项目的文件夹\n\n");
         prompt();
         std::wstring c = input();
-        if (c == L"0" || c.empty()) return;
+        if (c == L"0" || c.empty()){if(c==L"0")clearConsole();return;}
+        if(c==L"1"||c==L"2"||c==L"3")clearConsole();
         if (c == L"3") {DWORD err=setRecursiveSetting(!recursiveSetting());if(err)showError(L"无法修改设置",errorText(err));continue;}
         if (c == L"1" || c == L"2") {
             DWORD error = requestMenuChange(c == L"1");
@@ -433,8 +442,8 @@ static void settings() {
 static int interactive(bool forceNewConsole = false) {
     if (forceNewConsole) AllocConsole(); // dedicated window for automation/CLI
     if (!openConsole()) return 1;
-    SetConsoleTitleW(L"PackOut 2.2.0");
-    output(L"PackOut v2.2.0\n", 10);
+    SetConsoleTitleW(L"PackOut 2.2.1");
+    output(L"PackOut v2.2.1\n", 10);
     output(L"by IQ Online Studio, github.com/iqonli/PackOut\n\n");
     output(L"拆散指定文件夹，将内容移至上一级目录。\n\n");
     for (;;) {
@@ -443,7 +452,8 @@ static int interactive(bool forceNewConsole = false) {
                L"3=TakeOut 递归提取所有文件\n4=撤销操作\n5=设置\n\n");
         prompt();
         std::wstring c = input();
-        if (c == L"0" || c.empty()) return 0;
+        if (c == L"0" || c.empty()){if(c==L"0")clearConsole();return 0;}
+        if(c==L"1"||c==L"2"||c==L"3"||c==L"4"||c==L"5")clearConsole();
         if (c == L"4") {
             auto path=exePath();
             if(path.empty()||reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",path.c_str(),L"--undo",nullptr,SW_SHOWNORMAL))<=32)showError(L"无法打开撤销操作",L"无法启动 PackIn。");
@@ -456,6 +466,7 @@ static int interactive(bool forceNewConsole = false) {
         output(L"输入文件夹路径，也可以拖入文件夹：\n\n");
         prompt();
         std::wstring path = input();
+        if(!path.empty())clearConsole();
         return path.empty() ? 0 : runFolder(path,m);
     }
 }

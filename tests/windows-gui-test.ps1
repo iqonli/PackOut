@@ -7,6 +7,8 @@ $root=Join-Path $env:RUNNER_TEMP ('packout-gui-'+[guid]::NewGuid().ToString('N')
 New-Item -ItemType Directory -Path $root|Out-Null
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
 using System.Text;
@@ -54,6 +56,44 @@ function Launch([string[]]$argsList){
     $p=Start-Process -FilePath $Exe -ArgumentList $q -PassThru
     $processes.Add($p);return $p
 }
+function UiElements([IntPtr]$h){
+    try{
+        $rootElement=[System.Windows.Automation.AutomationElement]::FromHandle($h)
+        if($null -eq $rootElement){return}
+        $elements=$rootElement.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
+        foreach($element in $elements){$element}
+    }catch{}
+}
+function UiFind([IntPtr]$h,[string]$name,[string]$kind=''){
+    $until=(Get-Date).AddSeconds(5)
+    do{
+        foreach($e in (UiElements $h)){
+            try{
+                if($e.Current.Name -eq $name -and (!$kind -or $e.Current.ControlType.ProgrammaticName -eq "ControlType.$kind")){return $e}
+            }catch{}
+        }
+        Start-Sleep -Milliseconds 80
+    }while((Get-Date) -lt $until)
+    throw "UI Automation control not found: $name / $kind"
+}
+function UiClick([IntPtr]$h,[string]$name){
+    $e=UiFind $h $name 'Button'
+    $pattern=$e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $pattern.Invoke()
+    Log "PASS: invoked UIA command link: $name"
+    Start-Sleep -Milliseconds 180
+}
+function UiCheck([IntPtr]$h,[string]$name){
+    $e=UiFind $h $name 'CheckBox'
+    $pattern=$e.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+    if($pattern.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On){$pattern.Toggle()}
+    Check ($pattern.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) "checked $name"
+}
+function DumpUi([IntPtr]$h){
+    foreach($e in (UiElements $h)){
+        try{Log ("UIA: "+$e.Current.ControlType.ProgrammaticName+" id="+$e.Current.AutomationId+" name="+$e.Current.Name)}catch{}
+    }
+}
 function Window([Diagnostics.Process]$p,[string]$title,[string]$child='', [int]$timeout=15000){
     $until=(Get-Date).AddMilliseconds($timeout)
     do{
@@ -62,9 +102,11 @@ function Window([Diagnostics.Process]$p,[string]$title,[string]$child='', [int]$
             if([GUI]::Title($h) -ne $title){continue}
             if(!$child){return $h}
             foreach($c in [GUI]::Children($h)){if([GUI]::Text($c).Contains($child)){return $h}}
+            foreach($e in (UiElements $h)){try{if($e.Current.Name.Contains($child)){return $h}}catch{}}
         }
         Start-Sleep -Milliseconds 80
     }while((Get-Date) -lt $until)
+    foreach($h in [GUI]::Windows($p.Id)){Log ('Window: '+[GUI]::Title($h));DumpUi $h}
     throw "Window not found: $title / $child"
 }
 function FindChild([IntPtr]$h,[string]$text){
@@ -105,7 +147,7 @@ function Case([string]$name,[scriptblock]$body){
     catch{
         $detail=$_.Exception.Message;Log "FAIL: $name : $detail"
         $results.Add([ordered]@{name=$name;status='FAIL';detail=$detail})
-        try{Capture ('failure-'+($results.Count.ToString('00')))}catch{Log "Failure capture: $_"}
+        try{foreach($pr in $processes){if(!$pr.HasExited){foreach($wh in [GUI]::Windows($pr.Id)){DumpUi $wh}}};Capture ('failure-'+($results.Count.ToString('00')))}catch{Log "Failure capture: $_"}
     }finally{
         for($i=$before;$i -lt $processes.Count;$i++){if(!$processes[$i].HasExited){Stop-Process -Id $processes[$i].Id -Force -ErrorAction SilentlyContinue}}
     }
@@ -120,9 +162,10 @@ try{
         $p=Launch @('--copy',$a)
         $h=Window $p '替换或跳过文件' '保留这两个文件'
         Capture '01-file-conflict' $h
-        Click $h (FindChild $h '对所有当前项目执行此操作')
+        DumpUi $h
+        UiCheck $h '对所有当前项目执行此操作'
         Capture '02-file-conflict-apply-all' $h
-        Click $h (Id $h 101)
+        UiClick $h '保留这两个文件 (重命名)'
         EndProcess $p
         Check (([IO.File]::ReadAllText("$root\file\Music (1).flac")) -eq 'new') 'first conflict renamed'
         Check (([IO.File]::ReadAllText("$root\file\Track (1).flac")) -eq 'new2') 'second conflict used apply-all'
@@ -134,7 +177,7 @@ try{
         $p=Launch @('--autodel',$a)
         $h=Window $p '确认文件夹替换' '合并文件夹'
         Capture '03-folder-conflict' $h
-        Click $h (Id $h 100);EndProcess $p
+        UiClick $h '合并文件夹';EndProcess $p
         Check ([IO.File]::Exists("$root\folder\Music\one.txt")) 'merged source file'
         Check ([IO.File]::Exists("$root\folder\Music\two.txt")) 'existing destination kept'
         Check (!(Test-Path -LiteralPath $a)) 'AutoDel removed empty source'
@@ -146,11 +189,12 @@ try{
         $p=Launch @('--batch-takeout',$a,$b)
         $h=Window $p 'PackOut - TakeOut' '将所有文件夹合并Take'
         Capture '04-takeout-multi' $h
-        Click $h (Id $h 101)
-        $h=Window $p 'PackOut - TakeOut' '若文件完全相同'
+        UiClick $h '将所有文件夹合并Take'
+        $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
         Capture '05-takeout-naming' $h
-        Click $h (FindChild $h '若文件完全相同')
-        Click $h (Id $h 102)
+        DumpUi $h
+        UiCheck $h '若文件完全相同，仅保留第一个，其他跳过'
+        UiClick $h '相对路径/文件名'
         $h=Window $p '重命名' '设置路径分隔符'
         Capture '06-separator-default' $h
         Check ([GUI]::SetText((Id $h 10),'-')) 'edit separator'
@@ -168,11 +212,11 @@ try{
         Put "$a\Music.flac" 'first';Put "$a\Music\Music.flac" 'second'
         $p=Launch @('--takeout',$a)
         $h=Window $p 'PackOut - TakeOut' '若文件完全相同'
-        Click $h (Id $h 101)
+        UiClick $h '原文件名，有较深层同名文件时重命名到“相对路径/文件名”'
         $h=Window $p '重命名' '设置路径分隔符'
         Click $h (Id $h 11)
         $h=Window $p 'PackOut - TakeOut' '若文件完全相同'
-        Click $h (Id $h 100)
+        UiClick $h '原文件名，有同名文件时重命名'
         $h=Window $p '重命名' '设置重命名内容'
         Capture '08-rename-default' $h
         Check ([GUI]::SetText((Id $h 10),'%filename%')) 'invalid template entered'
@@ -234,8 +278,8 @@ try{
     Case 'Close TakeOut command-link window without Cancel button' {
         $a=Join-Path $root 'close\A';Put "$a\one.txt" 'one'
         $p=Launch @('--takeout',$a)
-        $h=Window $p 'PackOut - TakeOut' '重命名每个文件到'
-        Check (([GUI]::GetDlgItem($h,2)) -eq [IntPtr]::Zero) 'no Cancel button in command-link dialog'
+        $h=Window $p 'PackOut - TakeOut' '原文件名，有同名文件时重命名'
+        Check (@(UiElements $h | Where-Object { $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $_.Current.Name -in @('取消','Cancel') }).Count -eq 0) 'no Cancel button in command-link dialog'
         Check ([GUI]::Close($h)) 'close naming via titlebar'
         EndProcess $p 2
         Check (!(Test-Path -LiteralPath "$root\close\A (TakeOut)")) 'no output created'

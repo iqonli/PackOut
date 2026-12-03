@@ -261,9 +261,15 @@ static bool enumerate(Job& job) {
 static void evaluate(Job& job, Mode mode) {
     for (const auto& item : job.items) {
         fs::path destination = item.actual.empty() ? item.target : item.actual;
-        bool ok = item.queued && item.reported && item.status == S_OK && pathExists(destination);
-        if (mode == Mode::AutoDel) ok = ok && !pathExists(item.source);
-        else ok = ok && pathExists(item.source);
+        // For a move, the final filesystem state is authoritative. Shell may
+        // report a non-S_OK success code or skip a per-item callback after a
+        // same-volume rename; requiring status == S_OK gives false failures.
+        bool ok = item.queued && pathExists(destination);
+        if (mode == Mode::AutoDel) {
+            ok = ok && !pathExists(item.source);
+        } else {
+            ok = ok && item.reported && SUCCEEDED(item.status) && pathExists(item.source);
+        }
         if (ok) ++job.success;
         else ++job.failed;
     }
@@ -275,6 +281,13 @@ static bool perform(Job& job, Mode mode) {
     if (FAILED(hr)) {
         showError(L"无法启动文件操作", errorText(static_cast<DWORD>(hr)));
         return false;
+    }
+    // Use the native Vista+ operations progress dialog when available.
+    // Shell retains control of whether it needs to display the window.
+    ComPtr<IOperationsProgressDialog> progress;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ProgressDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(progress.GetAddressOf())))) {
+        shell->SetProgressDialog(progress.Get());
     }
     auto* sink = new Sink(job.items);
     DWORD cookie = 0;
@@ -399,7 +412,8 @@ static void settings() {
         }
     }
 }
-static int interactive() {
+static int interactive(bool forceNewConsole = false) {
+    if (forceNewConsole) AllocConsole(); // dedicated window for automation/CLI
     if (!openConsole()) return 1;
     SetConsoleTitleW(L"PackOut 2.0");
     output(L"\nPackOut v2.0\nby IQ Online Studio, github.com/iqonli\n\n", 10);
@@ -430,6 +444,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     int code = 0;
     if (!argv || argc <= 1) code = interactive();
+    else if (argc == 2 && std::wstring(argv[1]) == L"--console")
+        code = interactive(true);
     else if (argc == 3 && std::wstring(argv[1]) == L"--autodel")
         code = runFolder(argv[2], Mode::AutoDel);
     else if (argc == 3 && std::wstring(argv[1]) == L"--remain")

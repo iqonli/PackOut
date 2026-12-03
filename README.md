@@ -29,6 +29,10 @@ TakeOut 采用 StrCmpLogicalW 自然名称排序，先文件后目录。原名�
 
 进度统一按逻辑字节数显示（B/KiB/MiB/GiB/TiB），已完成移动、跳过及失败计入已处理进度；取消停止后续任务。报告分别统计 SUCCESS、FAILED、DUPLICATE、SKIPPED、WARNING。成功且无警告自动关闭，其他情况保留报告。文件错误不会中断后续任务。
 
+## 分发
+
+正式 Release 和 Perry 均直接提供 `PackOut2-x64.exe` 与 `PackOut2-x86.exe`，不额外包装 ZIP。GitHub Actions 的原始 artifact 下载格式不受此约定影响。
+
 ## 构建
 
 MSVC C++17，/MT，内嵌 Common Controls v6 清单，动态调用 TaskDialog，保留 2.0.1 序数 345 启动兼容处理。xxHash 0.8.3（BSD-2-Clause，third_party/xxhash.h 内含许可证）静态编译，无第三方运行时依赖。Windows 7 及 Windows 10 实机兼容性仍需实际验证。

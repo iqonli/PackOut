@@ -222,7 +222,7 @@ struct HistoryFile {
     fs::path source,dest; wchar_t state=L'N'; U64 size=0,lo=0,hi=0; std::wstring error;
     bool originalHashed=false;U64 originalSize=0,originalLo=0,originalHi=0;bool cleaned=false;
 };
-struct HistoryRoot {fs::path source,output; U64 warnings=0;std::map<std::wstring,HistoryFile> files;std::set<fs::path> directories;bool snapshot=false,complete=false,finalized=false,cleanup=false;};
+struct HistoryRoot {fs::path source,output; U64 warnings=0;std::map<std::wstring,HistoryFile> files;std::set<fs::path> directories,resultDirectories;bool snapshot=false,complete=false,finalized=false,cleanup=false,renamePending=false;};
 struct HistoryOperation {std::wstring id;U64 ms=0;std::map<std::wstring,HistoryRoot> roots;};
 static std::string historyUtf8(const std::wstring& s){
     if(s.empty())return {};int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0,nullptr,nullptr);
@@ -255,10 +255,27 @@ struct HistoryStore {
             else if(!missing(GetLastError()))throw std::runtime_error("history path");
         }catch(...){ReleaseMutex(mutex);CloseHandle(mutex);mutex=nullptr;throw;}
     }
-    ~HistoryStore(){if(mutex){if(locked)ReleaseMutex(mutex);CloseHandle(mutex);}}
+    void release(){if(locked){ReleaseMutex(mutex);locked=false;}}
+    void acquire(){
+        if(locked)return;
+        DWORD wait=WaitForSingleObject(mutex,0);
+        if(wait!=WAIT_OBJECT_0&&wait!=WAIT_ABANDONED)throw std::runtime_error("history busy");
+        locked=true;
+        try{
+            if(!safeParents(path))throw std::runtime_error("history path");
+            operations.clear();
+            auto flags=attr(path);
+            if(flags!=INVALID_FILE_ATTRIBUTES){
+                if(flags&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))throw std::runtime_error("history path");
+                load();
+            }else if(!missing(GetLastError()))throw std::runtime_error("history path");
+        }catch(...){release();throw;}
+    }
+    ~HistoryStore(){if(mutex){release();CloseHandle(mutex);}}
     static std::wstring opLine(const HistoryOperation& o){std::wostringstream s;s<<L"B "<<std::quoted(o.id)<<L" "<<o.ms<<L"\n";return s.str();}
-    static std::wstring rootLine(const HistoryOperation& o,const HistoryRoot& r){std::wostringstream s;s<<L"R "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<std::quoted(r.output.wstring())<<L" "<<r.warnings<<L" "<<r.snapshot<<L" "<<r.complete<<L" "<<r.finalized<<L" "<<r.cleanup<<L"\n";return s.str();}
+    static std::wstring rootLine(const HistoryOperation& o,const HistoryRoot& r){std::wostringstream s;s<<L"R "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<std::quoted(r.output.wstring())<<L" "<<r.warnings<<L" "<<r.snapshot<<L" "<<r.complete<<L" "<<r.finalized<<L" "<<r.cleanup<<L" "<<r.renamePending<<L"\n";return s.str();}
     static std::wstring directoryLine(const HistoryOperation& o,const HistoryRoot& r,const fs::path& p){std::wostringstream s;s<<L"D "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<std::quoted(p.wstring())<<L"\n";return s.str();}
+    static std::wstring resultDirectoryLine(const HistoryOperation& o,const HistoryRoot& r,const fs::path& p){std::wostringstream s;s<<L"T "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<std::quoted(p.wstring())<<L"\n";return s.str();}
     static std::wstring fileLine(const HistoryOperation& o,const HistoryRoot& r,const HistoryFile& f){
         std::wostringstream s;s<<L"F "<<std::quoted(o.id)<<L" "<<std::quoted(r.source.wstring())<<L" "<<f.state<<L" "<<f.size<<L" "<<f.lo<<L" "<<f.hi<<L" "<<std::quoted(f.source.wstring())<<L" "<<std::quoted(f.dest.wstring())<<L" "<<std::quoted(historyClean(f.error))<<L" "<<f.originalHashed<<L" "<<f.originalSize<<L" "<<f.originalLo<<L" "<<f.originalHi<<L" "<<f.cleaned<<L"\n";return s.str();
     }
@@ -283,12 +300,20 @@ struct HistoryStore {
                 auto it=operations.find(id);if(it==operations.end()||!(s>>std::quoted(root)))throw std::runtime_error("history format");
                 if(type==L'R'){if(!(s>>std::quoted(out)>>w))throw std::runtime_error("history format");auto& r=it->second.roots[normalizedKey(root)];r.source=root;r.output=out;r.warnings=w;
                     // Old 2.2.0 journal lines have no snapshot suffix.
-                    if(s>>r.snapshot){if(!(s>>r.complete>>r.finalized))throw std::runtime_error("history snapshot");if(!(s>>r.cleanup))s.clear();}
+                    if(s>>r.snapshot){if(!(s>>r.complete>>r.finalized))throw std::runtime_error("history snapshot");if(!(s>>r.cleanup))s.clear();else if(!(s>>r.renamePending))s.clear();}
                 }
-                else if(type==L'D'){
+                else if(type==L'D'||type==L'T'){
                     auto ri=it->second.roots.find(normalizedKey(root));std::wstring dir;
-                    if(ri==it->second.roots.end()||!(s>>std::quoted(dir))||!beneath(fs::path(dir),ri->second.source))throw std::runtime_error("history directory");
-                    ri->second.directories.insert(fs::path(dir));
+                    if(ri==it->second.roots.end()||!(s>>std::quoted(dir)))throw std::runtime_error("history directory");
+                    fs::path p(dir);
+                    if(type==L'D'){
+                        if(!beneath(p,ri->second.source))throw std::runtime_error("history directory");
+                        ri->second.directories.insert(p);
+                    }else{
+                        if(!p.is_absolute()||!beneath(p,ri->second.source.parent_path())||
+                            normalizedKey(p)==normalizedKey(ri->second.source.parent_path()))throw std::runtime_error("history result directory");
+                        ri->second.resultDirectories.insert(p);
+                    }
                 }
                 else if(type==L'F'){
                     auto ri=it->second.roots.find(normalizedKey(root));
@@ -303,7 +328,7 @@ struct HistoryStore {
     }
     void compact(){
         if(operations.empty()){if(!DeleteFileW(path.c_str())&&!missing(GetLastError()))throw std::runtime_error("history delete");return;}
-        std::wstring data;for(auto& kv:operations){auto& o=kv.second;data+=opLine(o);for(auto& rv:o.roots){auto& r=rv.second;data+=rootLine(o,r);for(auto& d:r.directories)data+=directoryLine(o,r,d);for(auto& fv:r.files)data+=fileLine(o,r,fv.second);}}
+        std::wstring data;for(auto& kv:operations){auto& o=kv.second;data+=opLine(o);for(auto& rv:o.roots){auto& r=rv.second;data+=rootLine(o,r);for(auto& d:r.directories)data+=directoryLine(o,r,d);for(auto& d:r.resultDirectories)data+=resultDirectoryLine(o,r,d);for(auto& fv:r.files)data+=fileLine(o,r,fv.second);}}
         GUID id{};if(FAILED(CoCreateGuid(&id)))throw std::runtime_error("history temp");wchar_t b[40]{};StringFromGUID2(id,b,40);auto tmp=path.parent_path()/(std::wstring(L"history.")+b+L".tmp");
         try{write(tmp,data,CREATE_NEW,GENERIC_WRITE);if(!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("history replace");}
         catch(...){DeleteFileW(tmp.c_str());throw;}
@@ -321,7 +346,7 @@ struct Progress {
     HWND wnd{},modeLabel{},current{},percent{},bar{},amount{},successLabel{},failureLabel{},summaryLabel{},duplicateLabel{},warningLabel{},reportBox{};
     Mode mode;U64 total=0,done=0,active=0,success=0,failed=0,duplicate=0,skipped=0,warnings=0;bool cancel=false,finished=false,scanning=true;
     std::wstring log;std::vector<fs::path> destinations,results;int packDepth=0;ULONGLONG lastUpdate=0;
-    bool deferDirRemoval=false;
+    bool deferDirRemoval=false,cleaning=false;
     fs::path sameNameRoot; // Only set while promoting a direct same-name child in AutoDel.
     HistoryStore* history=nullptr;HistoryOperation* histOp=nullptr;HistoryRoot* histRoot=nullptr;HistoryFile* histFile=nullptr;bool undoing=false;bool forceApproved=false;U64 forceSize=0,forceLo=0,forceHi=0;
     explicit Progress(Mode m):mode(m){}
@@ -485,8 +510,16 @@ static bool historyBeforeMove(HANDLE source,const fs::path& target,Progress& g) 
 }
 static bool exact(HANDLE a,HANDLE b,Progress& g) {
     LARGE_INTEGER x{},y{};if(!GetFileSizeEx(a,&x)||!GetFileSizeEx(b,&y)||x.QuadPart!=y.QuadPart||!seek0(a)||!seek0(b))return false;
-    std::vector<char> m(1<<20),n(m.size());DWORD i=0,j=0;
-    do{g.update();if(g.cancel||!ReadFile(a,m.data(),static_cast<DWORD>(m.size()),&i,nullptr)||!ReadFile(b,n.data(),static_cast<DWORD>(n.size()),&j,nullptr)||i!=j||memcmp(m.data(),n.data(),i))return false;}while(i);return true;
+    std::vector<char> m(1<<20),n(m.size());DWORD i=0,j=0;U64 read=0;
+    do{
+        if(g.cleaning){g.active=read;g.update();}
+        else g.update();
+        if(g.cancel||!ReadFile(a,m.data(),static_cast<DWORD>(m.size()),&i,nullptr)||
+           !ReadFile(b,n.data(),static_cast<DWORD>(n.size()),&j,nullptr)||i!=j||memcmp(m.data(),n.data(),i))return false;
+        read+=i;
+        if(g.cleaning){g.active=read;g.update();}
+    }while(i);
+    return true;
 }
 static bool sameContent(const fs::path& a,const fs::path& b,Progress& g) {
     Handle x(openRead(a)),y(openRead(b));BY_HANDLE_FILE_INFORMATION i{},j{};if(!x.ok()||!y.ok()||!identity(x.h,i)||!identity(y.h,j)||i.nFileSizeHigh!=j.nFileSizeHigh||i.nFileSizeLow!=j.nFileSizeLow)return false;
@@ -632,6 +665,10 @@ static void packNodeImpl(const Node& n,fs::path target,Mode mode,Options& o,Prog
         U64 successBefore=g.success,duplicateBefore=g.duplicate;
         bool created=a==INVALID_FILE_ATTRIBUTES;
         if(created&&!CreateDirectoryW(longPath(target).c_str(),nullptr)){g.err(target,errorText(GetLastError()));g.finishFile(n.weight);return;}
+        if(created&&mode==Mode::AutoDel&&g.histRoot&&g.history){
+            g.histRoot->resultDirectories.insert(target);
+            g.history->append(HistoryStore::resultDirectoryLine(*g.histOp,*g.histRoot,target));
+        }
         if(attr(target)&FILE_ATTRIBUTE_REPARSE_POINT){g.err(target,L"目标是重解析点。");g.finishFile(n.weight);return;}
         // Process ordinary siblings first. A same-name descendant is moved
         // into its parent only after the parent's original children have been handled.

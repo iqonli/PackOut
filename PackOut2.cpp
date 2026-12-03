@@ -10,6 +10,7 @@
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <commctrl.h>
+#include <shlwapi.h>
 #include <wrl/client.h>
 #include <filesystem>
 #include <string>
@@ -110,7 +111,16 @@ static int dialog(const std::wstring& title, const std::wstring& message,
     HMODULE controls = LoadLibraryExW(L"comctl32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (controls) {
         auto proc = reinterpret_cast<TaskDialogFn>(GetProcAddress(controls, "TaskDialogIndirect"));
-        if (!proc) proc = reinterpret_cast<TaskDialogFn>(GetProcAddress(controls, MAKEINTRESOURCEA(345)));
+        if (!proc) {
+            // Ordinal-only exports are safe to query only on v6.10+.
+            using VersionFn = HRESULT (CALLBACK*)(DLLVERSIONINFO*);
+            auto version = reinterpret_cast<VersionFn>(GetProcAddress(controls, "DllGetVersion"));
+            DLLVERSIONINFO info{};
+            info.cbSize = sizeof(info);
+            if (version && SUCCEEDED(version(&info)) &&
+                (info.dwMajorVersion > 6 || (info.dwMajorVersion == 6 && info.dwMinorVersion >= 10)))
+                proc = reinterpret_cast<TaskDialogFn>(GetProcAddress(controls, MAKEINTRESOURCEA(345)));
+        }
         HRESULT result = proc ? proc(&cfg, &choice, nullptr, nullptr) : E_NOTIMPL;
         FreeLibrary(controls);
         if (SUCCEEDED(result)) return choice;

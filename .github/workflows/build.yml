@@ -1,0 +1,43 @@
+name: Build PackOut 2.0
+
+on:
+  push:
+    paths:
+      - 'PackOut2.cpp'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Compile
+        shell: cmd
+        run: >
+          cl /nologo /std:c++17 /EHsc /W4 /utf-8 /O2 /MT
+          PackOut2.cpp
+          /Fe:PackOut2-${{ matrix.arch }}.exe
+          /link /SUBSYSTEM:WINDOWS
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: PackOut2-${{ matrix.arch }}
+          path: PackOut2-${{ matrix.arch }}.exe
+          if-no-files-found: error
+          retention-days: 3

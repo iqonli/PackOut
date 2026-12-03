@@ -1,0 +1,47 @@
+name: PackOut Windows Real Tests
+
+on:
+  push:
+    paths:
+      - 'PackOut2.cpp'
+      - 'tests/windows-real-test.ps1'
+      - '.github/workflows/windows-real-test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-real-test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile actual EXE
+        shell: cmd
+        run: >
+          cl /nologo /std:c++17 /EHsc /W4 /utf-8 /O2 /MT
+          PackOut2.cpp /Fe:PackOut2-test.exe
+          /link /SUBSYSTEM:WINDOWS
+
+      - name: Exercise real Windows Shell operations and capture desktop
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          ./tests/windows-real-test.ps1 -Exe ./PackOut2-test.exe -Output ./test-output
+
+      - name: Upload screenshots, report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PackOut2-Windows-real-tests
+          path: test-output/
+          if-no-files-found: warn
+          retention-days: 7
